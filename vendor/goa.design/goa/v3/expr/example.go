@@ -4,10 +4,9 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"regexp/syntax"
+	"strings"
 	"time"
-
-	googleuuid "github.com/google/uuid"
-	regen "github.com/zach-klippenstein/goregen"
 )
 
 const (
@@ -18,7 +17,7 @@ const (
 // Example returns the example set on the attribute at design time. If there
 // isn't such a value then Example computes a random value for the attribute
 // using the given random value producer.
-func (a *AttributeExpr) Example(r *ExampleGenerator) interface{} {
+func (a *AttributeExpr) Example(r *ExampleGenerator) any {
 	if ex := a.ExtractUserExamples(); len(ex) > 0 {
 		// Return the last item in the slice so that examples can be overridden
 		// in the DSL. Overridden examples are always appended to the UserExamples
@@ -26,7 +25,19 @@ func (a *AttributeExpr) Example(r *ExampleGenerator) interface{} {
 		return ex[len(ex)-1].Value
 	}
 
-	value, ok := a.Meta.Last("openapi:example")
+	if r.Randomizer == nil {
+		return nil
+	}
+
+	value, ok := a.Meta.Last("openapi:generate")
+	if !ok {
+		value, ok = a.Meta.Last("swagger:generate")
+	}
+	if ok && value == "false" {
+		return nil
+	}
+
+	value, ok = a.Meta.Last("openapi:example")
 	if !ok {
 		value, ok = a.Meta.Last("swagger:example")
 	}
@@ -51,7 +62,7 @@ func (a *AttributeExpr) Example(r *ExampleGenerator) interface{} {
 	)
 	for attempts < maxAttempts {
 		attempts++
-		var example interface{}
+		var example any
 		// Format comes first, since it initiates the example
 		if hasFormat {
 			example = byFormat(a, r)
@@ -144,7 +155,7 @@ func hasMinMaxValidation(a *AttributeExpr) bool {
 }
 
 // byLength generates a random size array of examples based on what's given.
-func byLength(a *AttributeExpr, r *ExampleGenerator) interface{} {
+func byLength(a *AttributeExpr, r *ExampleGenerator) any {
 	count := NewLength(a, r)
 	switch a.Type.Kind() {
 	case StringKind:
@@ -152,14 +163,14 @@ func byLength(a *AttributeExpr, r *ExampleGenerator) interface{} {
 	case BytesKind:
 		return []byte(r.Characters(count))
 	case MapKind:
-		raw := make(map[interface{}]interface{})
+		raw := make(map[any]any)
 		m := a.Type.(*Map)
 		for i := 0; i < count; i++ {
 			raw[m.KeyType.Example(r)] = m.ElemType.Example(r)
 		}
 		return m.MakeMap(raw)
 	case ArrayKind:
-		raw := make([]interface{}, count)
+		raw := make([]any, count)
 		ar := a.Type.(*Array)
 		for i := 0; i < count; i++ {
 			raw[i] = ar.ElemType.Example(r)
@@ -171,7 +182,7 @@ func byLength(a *AttributeExpr, r *ExampleGenerator) interface{} {
 }
 
 // byEnum returns a random selected enum value.
-func byEnum(a *AttributeExpr, r *ExampleGenerator) interface{} {
+func byEnum(a *AttributeExpr, r *ExampleGenerator) any {
 	if !hasEnumValidation(a) {
 		return nil
 	}
@@ -182,38 +193,32 @@ func byEnum(a *AttributeExpr, r *ExampleGenerator) interface{} {
 }
 
 // byFormat returns a random example based on the format the user asks.
-func byFormat(a *AttributeExpr, r *ExampleGenerator) interface{} {
+func byFormat(a *AttributeExpr, r *ExampleGenerator) any {
 	if !hasFormatValidation(a) {
 		return nil
 	}
 	format := a.Validation.Format
-	if res, ok := map[ValidationFormat]interface{}{
+	if res, ok := map[ValidationFormat]any{
 		FormatEmail:    r.Email(),
 		FormatHostname: r.Hostname(),
-		FormatDate:     time.Unix(int64(r.Int())%1454957045, 0).UTC().Format("2006-01-02"), // to obtain a "fixed" rand
-		FormatDateTime: time.Unix(int64(r.Int())%1454957045, 0).UTC().Format(time.RFC3339), // to obtain a "fixed" rand
+		FormatDate:     time.Unix(int64(r.Int())%1454957045, 0).UTC().Format(time.DateOnly), // to obtain a "fixed" rand
+		FormatDateTime: time.Unix(int64(r.Int())%1454957045, 0).UTC().Format(time.RFC3339),  // to obtain a "fixed" rand
 		FormatIPv4:     r.IPv4Address().String(),
 		FormatIPv6:     r.IPv6Address().String(),
 		FormatIP:       r.IPv4Address().String(),
 		FormatURI:      r.URL(),
 		FormatMAC: func() string {
-			res, err := regen.Generate(`([0-9A-F]{2}-){5}[0-9A-F]{2}`)
+			res, err := syntax.Parse(`([0-9A-F]{2}-){5}[0-9A-F]{2}`, 0)
 			if err != nil {
 				return "12-34-56-78-9A-BC"
 			}
-			return res
+			return patgen(res, r)
 		}(),
 		FormatCIDR:    "192.168.100.14/24",
 		FormatRegexp:  r.Characters(3) + ".*",
 		FormatRFC1123: time.Unix(int64(r.Int())%1454957045, 0).UTC().Format(time.RFC1123), // to obtain a "fixed" rand
-		FormatUUID: func() string {
-			uuid, err := googleuuid.NewUUID()
-			if err != nil {
-				return "12345678-1234-1234-9232-123456789ABC"
-			}
-			return uuid.String()
-		}(),
-		FormatJSON: `{"name":"example","email":"mail@example.com"}`,
+		FormatUUID:    r.UUID(),
+		FormatJSON:    `{"name":"example","email":"mail@example.com"}`,
 	}[format]; ok {
 		return res
 	}
@@ -223,24 +228,80 @@ func byFormat(a *AttributeExpr, r *ExampleGenerator) interface{} {
 // byPattern generates a random value that satisfies the pattern.
 //
 // Note: if multiple patterns are given, only one of them is used.
-func byPattern(a *AttributeExpr, r *ExampleGenerator) interface{} {
+func byPattern(a *AttributeExpr, r *ExampleGenerator) any {
 	if !hasPatternValidation(a) {
 		return false
 	}
 	pattern := a.Validation.Pattern
-	gen, err := regen.NewGenerator(pattern, &regen.GeneratorArgs{MaxUnboundedRepeatCount: 6})
+	re, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
 		return r.Name()
 	}
-	return gen.Generate()
+	return patgen(re.Simplify(), r)
 }
 
-func byMinMax(a *AttributeExpr, r *ExampleGenerator) interface{} {
+func patgen(re *syntax.Regexp, r *ExampleGenerator) string {
+	switch re.Op {
+	case syntax.OpAlternate:
+		i := r.Int() % len(re.Sub)
+		return patgen(re.Sub[i], r)
+	case syntax.OpCapture:
+		return patgen(re.Sub[0], r)
+	case syntax.OpConcat:
+		var res strings.Builder
+		for _, sub := range re.Sub {
+			res.WriteString(patgen(sub, r))
+		}
+		return res.String()
+	case syntax.OpLiteral:
+		return string(re.Rune)
+	case syntax.OpStar:
+		var res strings.Builder
+		count := r.Int() % 3
+		for i := 0; i < count; i++ {
+			res.WriteString(patgen(re.Sub[0], r))
+		}
+		return res.String()
+	case syntax.OpPlus:
+		var res strings.Builder
+		count := r.Int()%2 + 1
+		for i := 0; i < count; i++ {
+			res.WriteString(patgen(re.Sub[0], r))
+		}
+		return res.String()
+	case syntax.OpQuest:
+		if r.Int()%2 == 0 {
+			return patgen(re.Sub[0], r)
+		}
+		return ""
+	case syntax.OpRepeat:
+		var res strings.Builder
+		for i := 0; i < re.Min; i++ {
+			res.WriteString(patgen(re.Sub[0], r))
+		}
+		return res.String()
+	case syntax.OpCharClass:
+		var chars []rune
+		for i := 0; i < len(re.Rune); i += 2 {
+			start, end := re.Rune[i], re.Rune[i+1]
+			for j := start; j <= end; j++ {
+				chars = append(chars, j)
+			}
+		}
+		return string(chars[r.Int()%len(chars)])
+	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return r.Characters(1)
+	default:
+		return ""
+	}
+}
+
+func byMinMax(a *AttributeExpr, r *ExampleGenerator) any {
 	if !hasMinMaxValidation(a) {
 		return nil
 	}
 	var (
-		min  = math.Inf(-1)
+		min  float64
 		max  = math.Inf(1)
 		sign = 1
 	)
@@ -320,7 +381,7 @@ func byMinMax(a *AttributeExpr, r *ExampleGenerator) interface{} {
 	}
 }
 
-func checkPattern(a *AttributeExpr, example interface{}) bool {
+func checkPattern(a *AttributeExpr, example any) bool {
 	if !hasPatternValidation(a) {
 		return true
 	}
@@ -335,7 +396,7 @@ func checkPattern(a *AttributeExpr, example interface{}) bool {
 	return true
 }
 
-func checkMinMaxValue(a *AttributeExpr, example interface{}) bool {
+func checkMinMaxValue(a *AttributeExpr, example any) bool {
 	if !hasMinMaxValidation(a) {
 		return true
 	}

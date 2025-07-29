@@ -34,6 +34,8 @@ type (
 		// PkgName is the service HTTP client package import name,
 		// e.g. "storagec".
 		PkgName string
+		// Interceptors contains the data for client interceptors if any.
+		Interceptors *InterceptorData
 	}
 
 	// SubcommandData contains the data needed to render a sub-command.
@@ -56,6 +58,16 @@ type (
 		Conversion string
 		// Example is a valid command invocation, starting with the command name.
 		Example string
+		// Interceptors contains the data for client interceptors if any apply to the endpoint method.
+		Interceptors *InterceptorData
+	}
+
+	// InterceptorData contains the data needed to generate interceptor code.
+	InterceptorData struct {
+		// VarName is the name of the interceptor variable.
+		VarName string
+		// PkgName is the package name containing the interceptor type.
+		PkgName string
 	}
 
 	// FlagData contains the data needed to render a command-line flag.
@@ -75,7 +87,7 @@ type (
 		// Example returns a JSON serialized example value.
 		Example string
 		// Default returns the default value if any.
-		Default interface{}
+		Default any
 	}
 
 	// BuildFunctionData contains the data needed to generate a constructor
@@ -151,61 +163,71 @@ func BuildCommandData(data *service.Data) *CommandData {
 	if description == "" {
 		description = fmt.Sprintf("Make requests to the %q service", data.Name)
 	}
+
+	var interceptors *InterceptorData
+	if len(data.ClientInterceptors) > 0 {
+		interceptors = &InterceptorData{
+			VarName: "inter",
+			PkgName: data.PkgName,
+		}
+	}
+
 	return &CommandData{
-		Name:        codegen.KebabCase(data.Name),
-		VarName:     codegen.Goify(data.Name, false),
-		Description: description,
-		PkgName:     data.PkgName + "c",
+		Name:         codegen.KebabCase(data.Name),
+		VarName:      codegen.Goify(data.Name, false),
+		Description:  description,
+		PkgName:      data.PkgName + "c",
+		Interceptors: interceptors,
 	}
 }
 
 // BuildSubcommandData builds the data needed by CLI code generators to render
 // the CLI parsing of the service sub-command.
-func BuildSubcommandData(svcName string, m *service.MethodData, buildFunction *BuildFunctionData, flags []*FlagData) *SubcommandData {
-	var (
-		name        string
-		fullName    string
-		description string
+func BuildSubcommandData(data *service.Data, m *service.MethodData, buildFunction *BuildFunctionData, flags []*FlagData) *SubcommandData {
+	en := m.Name
+	name := codegen.KebabCase(en)
+	fullName := goifyTerms(data.Name, en)
+	description := m.Description
+	if description == "" {
+		description = fmt.Sprintf("Make request to the %q endpoint", m.Name)
+	}
 
-		conversion string
-	)
-	{
-		en := m.Name
-		name = codegen.KebabCase(en)
-		fullName = goifyTerms(svcName, en)
-		description = m.Description
-		if description == "" {
-			description = fmt.Sprintf("Make request to the %q endpoint", m.Name)
+	var conversion string
+	if m.Payload != "" && buildFunction == nil && len(flags) > 0 {
+		// No build function, just convert the arg to the body type
+		var convPre, convSuff string
+		target := "data"
+		if flagType(m.Payload) == "JSON" {
+			target = "val"
+			convPre = fmt.Sprintf("var val %s\n", m.Payload)
+			convSuff = "\ndata = val"
 		}
-
-		if buildFunction == nil && len(flags) > 0 {
-			// No build function, just convert the arg to the body type
-			var convPre, convSuff string
-			target := "data"
+		conv, _, check := conversionCode(
+			"*"+flags[0].FullName+"Flag",
+			target,
+			m.Payload,
+			false,
+		)
+		conversion = convPre + conv + convSuff
+		if check {
+			conversion = "var err error\n" + conversion
+			conversion += "\nif err != nil {\n"
 			if flagType(m.Payload) == "JSON" {
-				target = "val"
-				convPre = fmt.Sprintf("var val %s\n", m.Payload)
-				convSuff = "\ndata = val"
+				conversion += fmt.Sprintf(`return nil, nil, fmt.Errorf("invalid JSON for %s, \nerror: %%s, \nexample of valid JSON:\n%%s", err, %q)`,
+					flags[0].FullName+"Flag", flags[0].Example)
+			} else {
+				conversion += fmt.Sprintf(`return nil, nil, fmt.Errorf("invalid value for %s, must be %s")`,
+					flags[0].FullName+"Flag", flags[0].Type)
 			}
-			conv, _, check := conversionCode(
-				"*"+flags[0].FullName+"Flag",
-				target,
-				m.Payload,
-				false,
-			)
-			conversion = convPre + conv + convSuff
-			if check {
-				conversion = "var err error\n" + conversion
-				conversion += "\nif err != nil {\n"
-				if flagType(m.Payload) == "JSON" {
-					conversion += fmt.Sprintf(`return nil, nil, fmt.Errorf("invalid JSON for %s, \nerror: %%s, \nexample of valid JSON:\n%%s", err, %q)`,
-						flags[0].FullName+"Flag", flags[0].Example)
-				} else {
-					conversion += fmt.Sprintf(`return nil, nil, fmt.Errorf("invalid value for %s, must be %s")`,
-						flags[0].FullName+"Flag", flags[0].Type)
-				}
-				conversion += "\n}"
-			}
+			conversion += "\n}"
+		}
+	}
+
+	var interceptors *InterceptorData
+	if len(m.ClientInterceptors) > 0 {
+		interceptors = &InterceptorData{
+			VarName: "inter",
+			PkgName: data.PkgName,
 		}
 	}
 	sub := &SubcommandData{
@@ -216,8 +238,9 @@ func BuildSubcommandData(svcName string, m *service.MethodData, buildFunction *B
 		MethodVarName: m.VarName,
 		BuildFunction: buildFunction,
 		Conversion:    conversion,
+		Interceptors:  interceptors,
 	}
-	generateExample(sub, svcName)
+	generateExample(sub, data.Name)
 
 	return sub
 }
@@ -264,7 +287,7 @@ func FlagsCode(data []*CommandData) string {
 		Name:    "parse-endpoint-flags",
 		Source:  parseFlagsT,
 		Data:    data,
-		FuncMap: map[string]interface{}{"printDescription": printDescription},
+		FuncMap: map[string]any{"printDescription": printDescription},
 	}
 	var flagsCode bytes.Buffer
 	err := section.Write(&flagsCode)
@@ -282,7 +305,7 @@ func CommandUsage(data *CommandData) *codegen.SectionTemplate {
 		Name:    "cli-command-usage",
 		Source:  commandUsageT,
 		Data:    data,
-		FuncMap: map[string]interface{}{"printDescription": printDescription},
+		FuncMap: map[string]any{"printDescription": printDescription},
 	}
 }
 
@@ -293,7 +316,7 @@ func PayloadBuilderSection(buildFunction *BuildFunctionData) *codegen.SectionTem
 		Name:   "cli-build-payload",
 		Source: buildPayloadT,
 		Data:   buildFunction,
-		FuncMap: map[string]interface{}{
+		FuncMap: map[string]any{
 			"fieldCode": fieldCode,
 		},
 	}
@@ -308,7 +331,7 @@ func PayloadBuilderSection(buildFunction *BuildFunctionData) *codegen.SectionTem
 // description is the flag description
 // required determines if the flag is required
 // example is an example value for the flag
-func NewFlagData(svcn, en, name, typeName, description string, required bool, example, def interface{}) *FlagData {
+func NewFlagData(svcn, en, name, typeName, description string, required bool, example, def any) *FlagData {
 	ex := jsonExample(example)
 	fn := goifyTerms(svcn, en, name)
 	return &FlagData{
@@ -326,73 +349,71 @@ func NewFlagData(svcn, en, name, typeName, description string, required bool, ex
 // FieldLoadCode returns the code used in the build payload function that
 // initializes one of the payload object fields. It returns the initialization
 // code and a boolean indicating whether the code requires an "err" variable.
-func FieldLoadCode(f *FlagData, argName, argTypeName, validate string, defaultValue interface{}, payload expr.DataType, payloadRef string) (string, bool) {
+func FieldLoadCode(f *FlagData, argName, argTypeName, validate string, defaultValue any, payload expr.DataType, payloadRef string) (string, bool) {
 	var (
 		code    string
 		declErr bool
 		startIf string
 		endIf   string
 	)
-	{
-		if !f.Required {
-			startIf = fmt.Sprintf("if %s != \"\" {\n", f.FullName)
-			endIf = "\n}"
+	if !f.Required {
+		startIf = fmt.Sprintf("if %s != \"\" {\n", f.FullName)
+		endIf = "\n}"
+	}
+	if argTypeName == codegen.GoNativeTypeName(expr.String) {
+		ref := "&"
+		if f.Required || defaultValue != nil {
+			ref = ""
 		}
-		if argTypeName == codegen.GoNativeTypeName(expr.String) {
-			ref := "&"
-			if f.Required || defaultValue != nil {
-				ref = ""
-			}
-			code = argName + " = " + ref + f.FullName
-			declErr = validate != ""
-		} else {
-			var checkErr bool
-			code, declErr, checkErr = conversionCode(f.FullName, argName, argTypeName, !f.Required && defaultValue == nil)
-			if checkErr {
-				code += "\nif err != nil {\n"
-				nilVal := "nil"
-				if expr.IsPrimitive(payload) {
-					code += fmt.Sprintf("var zero %s\n", payloadRef)
-					nilVal = "zero"
-				}
-				if flagType(argTypeName) == "JSON" {
-					code += fmt.Sprintf(`return %s, fmt.Errorf("invalid JSON for %s, \nerror: %%s, \nexample of valid JSON:\n%%s", err, %q)`,
-						nilVal, argName, f.Example)
-				} else {
-					code += fmt.Sprintf(`return %s, fmt.Errorf("invalid value for %s, must be %s")`,
-						nilVal, argName, f.Type)
-				}
-				code += "\n}"
-			}
-		}
-		if validate != "" {
-			nilCheck := "if " + argName + " != nil {"
-			if strings.HasPrefix(validate, nilCheck) {
-				// hackety hack... the validation code is generated for the client and needs to
-				// account for the fact that the field could be nil in this case. We are reusing
-				// that code to validate a CLI flag which can never be nil.  Lint tools complain
-				// about that so remove the if statements. Ideally we'd have a better way to do
-				// this but that requires a lot of changes and the added complexity might not be
-				// worth it.
-				var lines []string
-				ls := strings.Split(validate, "\n")
-				for i := 1; i < len(ls)-1; i++ {
-					if ls[i+1] == nilCheck {
-						i++ // skip both closing brace on previous line and check
-						continue
-					}
-					lines = append(lines, ls[i])
-				}
-				validate = strings.Join(lines, "\n")
-			}
-			code += "\n" + validate + "\n"
+		code = argName + " = " + ref + f.FullName
+		declErr = validate != ""
+	} else {
+		var checkErr bool
+		code, declErr, checkErr = conversionCode(f.FullName, argName, argTypeName, !f.Required && defaultValue == nil)
+		if checkErr {
+			code += "\nif err != nil {\n"
 			nilVal := "nil"
 			if expr.IsPrimitive(payload) {
 				code += fmt.Sprintf("var zero %s\n", payloadRef)
 				nilVal = "zero"
 			}
-			code += fmt.Sprintf("if err != nil {\n\treturn %s, err\n}", nilVal)
+			if flagType(argTypeName) == "JSON" {
+				code += fmt.Sprintf(`return %s, fmt.Errorf("invalid JSON for %s, \nerror: %%s, \nexample of valid JSON:\n%%s", err, %q)`,
+					nilVal, argName, f.Example)
+			} else {
+				code += fmt.Sprintf(`return %s, fmt.Errorf("invalid value for %s, must be %s")`,
+					nilVal, argName, f.Type)
+			}
+			code += "\n}"
 		}
+	}
+	if validate != "" {
+		nilCheck := "if " + argName + " != nil {"
+		if strings.HasPrefix(validate, nilCheck) {
+			// hackety hack... the validation code is generated for the client and needs to
+			// account for the fact that the field could be nil in this case. We are reusing
+			// that code to validate a CLI flag which can never be nil.  Lint tools complain
+			// about that so remove the if statements. Ideally we'd have a better way to do
+			// this but that requires a lot of changes and the added complexity might not be
+			// worth it.
+			var lines []string
+			ls := strings.Split(validate, "\n")
+			for i := 1; i < len(ls)-1; i++ {
+				if ls[i+1] == nilCheck {
+					i++ // skip both closing brace on previous line and check
+					continue
+				}
+				lines = append(lines, ls[i])
+			}
+			validate = strings.Join(lines, "\n")
+		}
+		code += "\n" + validate + "\n"
+		nilVal := "nil"
+		if expr.IsPrimitive(payload) {
+			code += fmt.Sprintf("var zero %s\n", payloadRef)
+			nilVal = "zero"
+		}
+		code += fmt.Sprintf("if err != nil {\n\treturn %s, err\n}", nilVal)
 	}
 	return fmt.Sprintf("%s%s%s", startIf, code, endIf), declErr
 }
@@ -410,13 +431,13 @@ func flagType(tname string) string {
 }
 
 // jsonExample generates a json example
-func jsonExample(v interface{}) string {
+func jsonExample(v any) string {
 	// In JSON, keys must be a string. But goa allows map keys to be anything.
 	r := reflect.ValueOf(v)
 	if r.Kind() == reflect.Map {
 		keys := r.MapKeys()
 		if keys[0].Kind() != reflect.String {
-			a := make(map[string]interface{}, len(keys))
+			a := make(map[string]any, len(keys))
 			var kstr string
 			for _, k := range keys {
 				switch t := k.Interface().(type) {
@@ -446,7 +467,7 @@ func jsonExample(v interface{}) string {
 		ex = string(b)
 	}
 	if strings.Contains(ex, "\n") {
-		ex = "'" + strings.Replace(ex, "'", "\\'", -1) + "'"
+		ex = "'" + strings.ReplaceAll(ex, "'", "\\'") + "'"
 	}
 	return ex
 }
@@ -556,8 +577,8 @@ func goifyTerms(terms ...string) string {
 }
 
 func printDescription(desc string) string {
-	res := strings.Replace(desc, "`", "`+\"`\"+`", -1)
-	res = strings.Replace(res, "\n", "\n\t", -1)
+	res := strings.ReplaceAll(desc, "`", "`+\"`\"+`")
+	res = strings.ReplaceAll(res, "\n", "\n\t")
 	return res
 }
 
@@ -580,7 +601,7 @@ func fieldCode(init *PayloadInitData) string {
 	// because the args cannot be user types.
 	c, _, err := codegen.InitStructFields(init.Args, varn, "", init.ReturnTypePkg)
 	if err != nil {
-		panic(err) //bug
+		panic(err) // bug
 	}
 	return c
 }
@@ -682,7 +703,8 @@ const parseFlagsT = `var (
 `
 
 // input: commandData
-const commandUsageT = `{{ printf "%sUsage displays the usage of the %s command and its subcommands." .Name .Name | comment }}
+const commandUsageT = `
+{{ printf "%sUsage displays the usage of the %s command and its subcommands." .VarName .Name | comment }}
 func {{ .VarName }}Usage() {
 	fmt.Fprintf(os.Stderr, ` + "`" + `{{ printDescription .Description }}
 Usage:

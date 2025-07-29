@@ -242,6 +242,14 @@ func (a *AttributeScope) Name(att *expr.AttributeExpr, pkg string, ptr, useDefau
 		// GoTransform algorithm does not allow for an override.
 		return a.scope.GoTypeDef(att, ptr, useDefault)
 	}
+	if n, ok := att.Meta["struct:type:name"]; ok {
+		// If the attribute has a "struct:type:name" meta then use it as the
+		// type name.
+		if pkg == "" {
+			return n[0]
+		}
+		return pkg + "." + n[0]
+	}
 	return a.scope.GoFullTypeName(att, pkg)
 }
 
@@ -251,7 +259,7 @@ func (a *AttributeScope) Ref(att *expr.AttributeExpr, pkg string) string {
 }
 
 // Field returns a valid Go struct field name.
-func (a *AttributeScope) Field(att *expr.AttributeExpr, name string, firstUpper bool) string {
+func (*AttributeScope) Field(att *expr.AttributeExpr, name string, firstUpper bool) string {
 	return GoifyAtt(att, name, firstUpper)
 }
 

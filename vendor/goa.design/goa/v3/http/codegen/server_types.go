@@ -8,11 +8,12 @@ import (
 )
 
 // ServerTypeFiles returns the HTTP transport type files.
-func ServerTypeFiles(genpkg string, root *expr.RootExpr) []*codegen.File {
+func ServerTypeFiles(genpkg string, services *ServicesData) []*codegen.File {
+	root := services.Root
 	fw := make([]*codegen.File, len(root.API.HTTP.Services))
 	seen := make(map[string]struct{})
 	for i, r := range root.API.HTTP.Services {
-		fw[i] = serverType(genpkg, r, seen)
+		fw[i] = serverType(genpkg, r, seen, services)
 	}
 	return fw
 }
@@ -26,26 +27,25 @@ func ServerTypeFiles(genpkg string, root *expr.RootExpr) []*codegen.File {
 // slices, maps or objects always use pointers either implicitly - slices and
 // maps - or explicitly - objects.
 //
-//   * The payload struct fields (if a struct) hold pointers when not required
+//   - The payload struct fields (if a struct) hold pointers when not required
 //     and have no default value.
 //
-//   * Request body fields (if the body is a struct) always hold pointers to
+//   - Request body fields (if the body is a struct) always hold pointers to
 //     allow for explicit validation.
 //
-//   * Request header, path and query string parameter variables hold pointers
+//   - Request header, path and query string parameter variables hold pointers
 //     when not required. Request header, body fields and param variables that
 //     have default values are never required (enforced by DSL engine).
 //
-//   * The result struct fields (if a struct) hold pointers when not required
+//   - The result struct fields (if a struct) hold pointers when not required
 //     or have a default value (so generated code can set when null)
 //
-//   * Response body fields (if the body is a struct) and header variables hold
+//   - Response body fields (if the body is a struct) and header variables hold
 //     pointers when not required and have no default value.
-//
-func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct{}) *codegen.File {
+func serverType(genpkg string, svc *expr.HTTPServiceExpr, _ map[string]struct{}, services *ServicesData) *codegen.File {
 	var (
 		path    string
-		data    = HTTPServices.Get(svc.Name())
+		data    = services.Get(svc.Name())
 		svcName = data.Service.PathName
 	)
 	path = filepath.Join(codegen.Gendir, "http", svcName, "server", "types.go")
@@ -56,7 +56,6 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 		codegen.GoaImport(""),
 		{Path: genpkg + "/" + svcName + "/" + "views", Name: data.Service.ViewsPkg},
 	}
-	imports = append(imports, data.Service.UserTypeImports...)
 	header := codegen.Header(svc.Name()+" HTTP server types", "server", imports)
 
 	var (
@@ -73,7 +72,7 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 			if data.Def != "" {
 				sections = append(sections, &codegen.SectionTemplate{
 					Name:   "request-body-type-decl",
-					Source: typeDeclT,
+					Source: readTemplate("type_decl"),
 					Data:   data,
 				})
 			}
@@ -86,7 +85,7 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 				if data.Def != "" {
 					sections = append(sections, &codegen.SectionTemplate{
 						Name:   "request-stream-payload-type-decl",
-						Source: typeDeclT,
+						Source: readTemplate("type_decl"),
 						Data:   data,
 					})
 				}
@@ -106,7 +105,7 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 					if tdata.Def != "" {
 						sections = append(sections, &codegen.SectionTemplate{
 							Name:   "response-server-body",
-							Source: typeDeclT,
+							Source: readTemplate("type_decl"),
 							Data:   tdata,
 						})
 					}
@@ -131,7 +130,7 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 					if data.Def != "" {
 						sections = append(sections, &codegen.SectionTemplate{
 							Name:   "error-body-type-decl",
-							Source: typeDeclT,
+							Source: readTemplate("type_decl"),
 							Data:   data,
 						})
 					}
@@ -151,7 +150,7 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 		if tdata.Def != "" {
 			sections = append(sections, &codegen.SectionTemplate{
 				Name:   "server-body-attributes",
-				Source: typeDeclT,
+				Source: readTemplate("type_decl"),
 				Data:   tdata,
 			})
 		}
@@ -165,7 +164,7 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 	for _, init := range initData {
 		sections = append(sections, &codegen.SectionTemplate{
 			Name:   "server-body-init",
-			Source: serverBodyInitT,
+			Source: readTemplate("server_body_init"),
 			Data:   init,
 		})
 	}
@@ -175,18 +174,18 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 		if init := adata.Payload.Request.PayloadInit; init != nil {
 			sections = append(sections, &codegen.SectionTemplate{
 				Name:    "server-payload-init",
-				Source:  serverTypeInitT,
+				Source:  readTemplate("server_type_init"),
 				Data:    init,
-				FuncMap: map[string]interface{}{"fieldCode": fieldCode},
+				FuncMap: map[string]any{"fieldCode": fieldCode},
 			})
 		}
 		if isWebSocketEndpoint(adata) && adata.ServerWebSocket.Payload != nil {
 			if init := adata.ServerWebSocket.Payload.Init; init != nil {
 				sections = append(sections, &codegen.SectionTemplate{
 					Name:    "server-payload-init",
-					Source:  serverTypeInitT,
+					Source:  readTemplate("server_type_init"),
 					Data:    init,
-					FuncMap: map[string]interface{}{"fieldCode": fieldCode},
+					FuncMap: map[string]any{"fieldCode": fieldCode},
 				})
 			}
 		}
@@ -196,7 +195,7 @@ func serverType(genpkg string, svc *expr.HTTPServiceExpr, seen map[string]struct
 	for _, data := range validatedTypes {
 		sections = append(sections, &codegen.SectionTemplate{
 			Name:   "server-validate",
-			Source: validateT,
+			Source: readTemplate("validate"),
 			Data:   data,
 		})
 	}
@@ -230,49 +229,7 @@ func fieldCode(init *InitData, typ string) string {
 	// because the headers and params cannot be user types.
 	c, _, err := codegen.InitStructFields(initArgs, varn, "", init.ReturnTypePkg)
 	if err != nil {
-		panic(err) //bug
+		panic(err) // bug
 	}
 	return c
 }
-
-// input: TypeData
-const typeDeclT = `{{ comment .Description }}
-type {{ .VarName }} {{ .Def }}
-`
-
-// input: InitData
-const serverTypeInitT = `{{ comment .Description }}
-func {{ .Name }}({{- range .ServerArgs }}{{ .VarName }} {{ .TypeRef }}, {{ end }}) {{ .ReturnTypeRef }} {
-{{- if .ServerCode }}
-	{{ .ServerCode }}
-	{{- if .ReturnTypeAttribute }}
-		res := &{{ .ReturnTypeName }}{
-			{{ .ReturnTypeAttribute }}: {{ if .ReturnIsPrimitivePointer }}&{{ end }}v,
-		}
-	{{- end }}
-{{- end }}
-{{- if .ReturnIsStruct }}
-	{{- if not .ServerCode }}
-	{{ if .ReturnTypeAttribute }}res{{ else }}v{{ end }} := &{{ .ReturnTypeName }}{}
-	{{- end }}
-	{{ fieldCode . "server" }}
-{{- end }}
-	return {{ if .ReturnTypeAttribute }}res{{ else }}v{{ end }}
-}
-`
-
-// input: InitData
-const serverBodyInitT = `{{ comment .Description }}
-func {{ .Name }}({{ range .ServerArgs }}{{ .VarName }} {{.TypeRef }}, {{ end }}) {{ .ReturnTypeRef }} {
-	{{ .ServerCode }}
-	return body
-}
-`
-
-// input: TypeData
-const validateT = `{{ printf "Validate%s runs the validations defined on %s" .VarName .Name | comment }}
-func Validate{{ .VarName }}(body {{ .Ref }}) (err error) {
-	{{ .ValidateDef }}
-	return 
-}
-`

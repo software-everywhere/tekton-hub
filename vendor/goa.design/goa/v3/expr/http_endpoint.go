@@ -1,6 +1,7 @@
 package expr
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -66,6 +67,10 @@ type (
 		MultipartRequest bool
 		// Redirect defines a redirect for the endpoint.
 		Redirect *HTTPRedirectExpr
+		// SSE defines the Server-Sent Events configuration for this endpoint if it's
+		// a streaming endpoint. If nil, the endpoint uses WebSockets by default or
+		// inherits the service-level SSE configuration if defined.
+		SSE *HTTPSSEExpr
 		// Meta is a set of key/value pairs with semantic that is
 		// specific to each generator, see dsl.Meta.
 		Meta MetaExpr
@@ -131,6 +136,9 @@ func (e *HTTPEndpointExpr) PathParams() *MappedAttributeExpr {
 	for _, r := range e.Routes {
 		for _, p := range r.Params() {
 			att := pat.Find(p)
+			if att == nil {
+				continue
+			}
 			obj.Set(p, att)
 			if e.Params.IsRequired(p) {
 				v.AddRequired(p)
@@ -216,7 +224,7 @@ func (e *HTTPEndpointExpr) Prepare() {
 				params.Merge(cpp)
 
 				// Inherit attributes for path params from parent service
-				WalkMappedAttr(cpp, func(name, _ string, _ *AttributeExpr) error {
+				WalkMappedAttr(cpp, func(name, _ string, _ *AttributeExpr) error { // nolint: errcheck
 					if att := c.MethodExpr.Payload.Find(name); att != nil {
 						if e.MethodExpr.Payload.Type == Empty {
 							e.MethodExpr.Payload.Type = &Object{}
@@ -269,6 +277,15 @@ func (e *HTTPEndpointExpr) Prepare() {
 			status = StatusNoContent
 		}
 		e.Responses = []*HTTPResponseExpr{{StatusCode: status}}
+	}
+
+	// Inherit SSE configuration from service or API level for streaming endpoints
+	if e.MethodExpr.Stream == ServerStreamKind && e.SSE == nil {
+		if e.Service.SSE != nil {
+			e.SSE = e.Service.SSE
+		} else if Root.API.HTTP.SSE != nil {
+			e.SSE = Root.API.HTTP.SSE
+		}
 	}
 
 	// Error -> ResponseError
@@ -371,6 +388,29 @@ func (e *HTTPEndpointExpr) Validate() error {
 			if len(rt.Views) > 1 {
 				verr.Add(e, "Endpoint cannot use SkipResponseBodyEncodeDecode when method result type defines multiple views.")
 			}
+		}
+	}
+
+	// Validate streaming endpoints for SSE compatibility
+	if e.MethodExpr.Stream == ServerStreamKind {
+		// Prepare already handles inheriting SSE from service or API level
+		if e.SSE != nil {
+			if err := e.SSE.Validate(e); err != nil {
+				var valErr *eval.ValidationErrors
+				if errors.As(err, &valErr) {
+					verr.Merge(valErr)
+				}
+			}
+		}
+	} else if e.SSE != nil {
+		// Error if SSE is defined but endpoint is not server streaming
+		switch e.MethodExpr.Stream {
+		case BidirectionalStreamKind:
+			verr.Add(e, "Server-Sent Events cannot be used with bidirectional streaming endpoints")
+		case ClientStreamKind:
+			verr.Add(e, "Server-Sent Events cannot be used with client-to-server streaming endpoints")
+		default:
+			verr.Add(e, "Server-Sent Events can only be used with endpoints that have a streaming result")
 		}
 	}
 
@@ -640,10 +680,13 @@ func (e *HTTPEndpointExpr) Validate() error {
 	if e.SkipRequestBodyEncodeDecode && body.Type != Empty {
 		verr.Add(e, "HTTP endpoint request body must be empty when using SkipRequestBodyEncodeDecode but not all method payload attributes are mapped to headers and params. Make sure to define Headers and Params as needed.")
 	}
+	// For streaming endpoints, check if request body is allowed
 	if e.MethodExpr.IsStreaming() && body.Type != Empty {
-		// Refer Websocket protocol - https://tools.ietf.org/html/rfc6455
-		// Protocol does not allow HTTP request body to be passed.
-		verr.Add(e, "HTTP endpoint request body must be empty when the endpoint uses streaming. Payload attributes must be mapped to headers and/or params.")
+		// SSE endpoints can have request bodies, but WebSocket endpoints cannot
+		// Refer WebSocket protocol - https://tools.ietf.org/html/rfc6455
+		if e.SSE == nil { // Only apply this validation to non-SSE streaming endpoints
+			verr.Add(e, "HTTP endpoint request body must be empty when the endpoint uses streaming. Payload attributes must be mapped to headers and/or params.")
+		}
 	}
 
 	return verr
@@ -737,7 +780,7 @@ func (e *HTTPEndpointExpr) validateParams() *eval.ValidationErrors {
 	// We have to figure out the actual type for the params because the actual
 	// type is initialized only during the finalize phase. In the validation
 	// phase, all param types are string type by default unless specified
-	// expliclty.
+	// explicitly.
 	initAttr(pparams, e.MethodExpr.Payload)
 	initAttr(qparams, e.MethodExpr.Payload)
 
@@ -745,7 +788,7 @@ func (e *HTTPEndpointExpr) validateParams() *eval.ValidationErrors {
 		verr.Add(e, "path parameter %s cannot be an object, path parameter types must be primitive, array or map (query string only)", name)
 	}
 	verr := new(eval.ValidationErrors)
-	WalkMappedAttr(pparams, func(name, _ string, a *AttributeExpr) error {
+	WalkMappedAttr(pparams, func(name, _ string, a *AttributeExpr) error { // nolint: errcheck
 		switch {
 		case IsObject(a.Type), IsMap(a.Type), IsUnion(a.Type):
 			invalidTypeErr(verr, e, name)
@@ -760,7 +803,7 @@ func (e *HTTPEndpointExpr) validateParams() *eval.ValidationErrors {
 		}
 		return nil
 	})
-	WalkMappedAttr(qparams, func(name, _ string, a *AttributeExpr) error {
+	WalkMappedAttr(qparams, func(name, _ string, a *AttributeExpr) error { // nolint: errcheck
 		switch {
 		case IsObject(a.Type), IsUnion(a.Type):
 			invalidTypeErr(verr, e, name)
@@ -778,13 +821,13 @@ func (e *HTTPEndpointExpr) validateParams() *eval.ValidationErrors {
 	if e.MethodExpr.Payload != nil {
 		switch e.MethodExpr.Payload.Type.(type) {
 		case *Object, UserType:
-			WalkMappedAttr(pparams, func(name, _ string, a *AttributeExpr) error {
+			WalkMappedAttr(pparams, func(name, _ string, _ *AttributeExpr) error { // nolint: errcheck
 				if e.MethodExpr.Payload.Find(name) == nil {
 					verr.Add(e, "Path parameter %q not found in payload.", name)
 				}
 				return nil
 			})
-			WalkMappedAttr(qparams, func(name, _ string, a *AttributeExpr) error {
+			WalkMappedAttr(qparams, func(name, _ string, _ *AttributeExpr) error { // nolint: errcheck
 				if e.MethodExpr.Payload.Find(name) == nil {
 					verr.Add(e, "Query string parameter %q not found in payload.", name)
 				}
@@ -815,7 +858,7 @@ func (e *HTTPEndpointExpr) validateHeadersAndCookies() *eval.ValidationErrors {
 	cookies := DupMappedAtt(e.Cookies)
 	initAttr(headers, e.MethodExpr.Payload)
 	initAttr(cookies, e.MethodExpr.Payload)
-	WalkMappedAttr(headers, func(name, _ string, a *AttributeExpr) error {
+	WalkMappedAttr(headers, func(name, _ string, a *AttributeExpr) error { // nolint: errcheck
 		switch {
 		case IsObject(a.Type), IsUnion(a.Type):
 			verr.Add(e, "header %q must be primitive or array", name)
@@ -830,7 +873,7 @@ func (e *HTTPEndpointExpr) validateHeadersAndCookies() *eval.ValidationErrors {
 		}
 		return nil
 	})
-	WalkMappedAttr(cookies, func(name, _ string, a *AttributeExpr) error {
+	WalkMappedAttr(cookies, func(name, _ string, a *AttributeExpr) error { // nolint: errcheck
 		switch {
 		case IsObject(a.Type), IsUnion(a.Type), IsArray(a.Type):
 			verr.Add(e, "cookie %q must be primitive", name)
@@ -843,7 +886,7 @@ func (e *HTTPEndpointExpr) validateHeadersAndCookies() *eval.ValidationErrors {
 	switch e.MethodExpr.Payload.Type.(type) {
 	case *Object, UserType:
 		hasBasicAuth := TaggedAttribute(e.MethodExpr.Payload, "security:username") != ""
-		WalkMappedAttr(headers, func(name, elem string, a *AttributeExpr) error {
+		WalkMappedAttr(headers, func(name, elem string, _ *AttributeExpr) error { // nolint: errcheck
 			if e.MethodExpr.Payload.Find(name) == nil {
 				verr.Add(e, "header %q not found in payload.", name)
 			}
@@ -855,7 +898,7 @@ func (e *HTTPEndpointExpr) validateHeadersAndCookies() *eval.ValidationErrors {
 			}
 			return nil
 		})
-		WalkMappedAttr(cookies, func(name, elem string, a *AttributeExpr) error {
+		WalkMappedAttr(cookies, func(name, _ string, _ *AttributeExpr) error { // nolint: errcheck
 			if e.MethodExpr.Payload.Find(name) == nil {
 				verr.Add(e, "cookie %q not found in payload.", name)
 			}
@@ -875,7 +918,7 @@ func (e *HTTPEndpointExpr) validateHeadersAndCookies() *eval.ValidationErrors {
 
 // EvalName returns the generic definition name used in error messages.
 func (r *RouteExpr) EvalName() string {
-	return fmt.Sprintf(`route %s "%s" of %s`, r.Method, r.Path, r.Endpoint.EvalName())
+	return fmt.Sprintf(`route %s %q of %s`, r.Method, r.Path, r.Endpoint.EvalName())
 }
 
 // Validate validates a route expression by ensuring that the route parameters

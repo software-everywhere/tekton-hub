@@ -119,7 +119,7 @@ func getPkgImport(pkg, cwd string) string {
 	return pkg
 }
 
-func getExternalTypeInfo(external interface{}) (string, string, error) {
+func getExternalTypeInfo(external any) (string, string, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return "", "", err
@@ -132,10 +132,10 @@ func getExternalTypeInfo(external interface{}) (string, string, error) {
 
 // ConvertFile returns the file containing the conversion and creation functions
 // if any.
-func ConvertFile(root *expr.RootExpr, service *expr.ServiceExpr) (*codegen.File, error) {
+func ConvertFile(root *expr.RootExpr, service *expr.ServiceExpr, services *ServicesData) (*codegen.File, error) {
 	// Filter conversion and creation functions that are relevant for this
 	// service
-	svc := Services.Get(service.Name)
+	svc := services.Get(service.Name)
 	var conversions, creations []*expr.TypeMap
 	for _, c := range root.Conversions {
 		for _, m := range service.Methods {
@@ -213,8 +213,7 @@ func ConvertFile(root *expr.RootExpr, service *expr.ServiceExpr) (*codegen.File,
 	}
 
 	// Build header section
-	pkgs = append(pkgs, &codegen.ImportSpec{Path: "context"})
-	pkgs = append(pkgs, codegen.GoaImport(""))
+	pkgs = append(pkgs, &codegen.ImportSpec{Path: "context"}, codegen.GoaImport(""))
 	path := filepath.Join(codegen.Gendir, codegen.SnakeCase(service.Name), "convert.go")
 	sections := []*codegen.SectionTemplate{
 		codegen.Header(service.Name+" service type conversion functions", svc.PkgName, pkgs),
@@ -238,8 +237,10 @@ func ConvertFile(root *expr.RootExpr, service *expr.ServiceExpr) (*codegen.File,
 		srcCtx := typeContext("", svc.Scope)
 		tgtCtx := codegen.NewAttributeContext(false, false, false, tgtPkg, codegen.NewNameScope())
 		srcAtt := &expr.AttributeExpr{Type: c.User}
+		tgtAtt := &expr.AttributeExpr{Type: dt}
+		tgtAtt.AddMeta("struct:type:name", dt.Name()) // Used by transformer to generate the correct type name.
 		code, tf, err := codegen.GoTransform(
-			&expr.AttributeExpr{Type: c.User}, &expr.AttributeExpr{Type: dt},
+			srcAtt, tgtAtt,
 			"t", "v", srcCtx, tgtCtx, "transform", true)
 		if err != nil {
 			return nil, err
@@ -260,7 +261,7 @@ func ConvertFile(root *expr.RootExpr, service *expr.ServiceExpr) (*codegen.File,
 		}
 		sections = append(sections, &codegen.SectionTemplate{
 			Name:   "convert-to",
-			Source: convertT,
+			Source: readTemplate("convert"),
 			Data:   data,
 		})
 	}
@@ -298,7 +299,7 @@ func ConvertFile(root *expr.RootExpr, service *expr.ServiceExpr) (*codegen.File,
 		}
 		sections = append(sections, &codegen.SectionTemplate{
 			Name:   "create-from",
-			Source: createT,
+			Source: readTemplate("create"),
 			Data:   data,
 		})
 	}
@@ -312,7 +313,7 @@ func ConvertFile(root *expr.RootExpr, service *expr.ServiceExpr) (*codegen.File,
 		seen[tf.Name] = struct{}{}
 		sections = append(sections, &codegen.SectionTemplate{
 			Name:   "convert-create-helper",
-			Source: transformHelperT,
+			Source: readTemplate("transform_helper"),
 			Data:   tf,
 		})
 	}
@@ -342,7 +343,7 @@ type dtRec struct {
 	seen map[string]expr.DataType
 }
 
-func (r dtRec) append(p string) dtRec {
+func appendPath(r dtRec, p string) dtRec {
 	r.path += p
 	return r
 }
@@ -355,7 +356,7 @@ func buildDesignType(dt *expr.DataType, t reflect.Type, ref expr.DataType, recs 
 	// check compatibility
 	if ref != nil {
 		if err := compatible(ref, t); err != nil {
-			return fmt.Errorf("%q: %s", t.Name(), err)
+			return fmt.Errorf("%q: %w", t.Name(), err)
 		}
 	}
 
@@ -414,8 +415,8 @@ func buildDesignType(dt *expr.DataType, t reflect.Type, ref expr.DataType, recs 
 			eref = expr.AsArray(ref).ElemType.Type
 		}
 		var elem expr.DataType
-		if err := buildDesignType(&elem, e, eref, rec.append("[0]")); err != nil {
-			return fmt.Errorf("%s", err)
+		if err := buildDesignType(&elem, e, eref, appendPath(rec, "[0]")); err != nil {
+			return fmt.Errorf("%w", err)
 		}
 		*dt = &expr.Array{ElemType: &expr.AttributeExpr{Type: elem}}
 
@@ -427,12 +428,12 @@ func buildDesignType(dt *expr.DataType, t reflect.Type, ref expr.DataType, recs 
 			vref = m.ElemType.Type
 		}
 		var kt expr.DataType
-		if err := buildDesignType(&kt, t.Key(), kref, rec.append(".key")); err != nil {
-			return fmt.Errorf("%s", err)
+		if err := buildDesignType(&kt, t.Key(), kref, appendPath(rec, ".key")); err != nil {
+			return fmt.Errorf("%w", err)
 		}
 		var vt expr.DataType
-		if err := buildDesignType(&vt, t.Elem(), vref, rec.append(".value")); err != nil {
-			return fmt.Errorf("%s", err)
+		if err := buildDesignType(&vt, t.Elem(), vref, appendPath(rec, ".value")); err != nil {
+			return fmt.Errorf("%w", err)
 		}
 		*dt = &expr.Map{KeyType: &expr.AttributeExpr{Type: kt}, ElemType: &expr.AttributeExpr{Type: vt}}
 
@@ -449,7 +450,12 @@ func buildDesignType(dt *expr.DataType, t reflect.Type, ref expr.DataType, recs 
 			atn, _ := attributeName(oref, f.Name)
 			if oref != nil {
 				if at := oref.Attribute(atn); at != nil {
-					if m := at.Meta["struct.field.external"]; len(m) > 0 {
+					if m := at.Meta["struct:field:external"]; len(m) > 0 {
+						if m[0] == "-" {
+							continue
+						}
+					}
+					if m := at.Meta["struct.field.external"]; len(m) > 0 { // Deprecated syntax. Only present for backward compatibility.
 						if m[0] == "-" {
 							continue
 						}
@@ -470,7 +476,7 @@ func buildDesignType(dt *expr.DataType, t reflect.Type, ref expr.DataType, recs 
 		rec.seen[t.Name()] = ut
 		var required []string
 		for i, f := range fields {
-			recf := rec.append("." + f.Name)
+			recf := appendPath(rec, "."+f.Name)
 			atn, fn := attributeName(oref, f.Name)
 			var aref expr.DataType
 			if oref != nil {
@@ -481,7 +487,7 @@ func buildDesignType(dt *expr.DataType, t reflect.Type, ref expr.DataType, recs 
 			var fdt expr.DataType
 			if f.Type.Kind() == reflect.Ptr {
 				if err := buildDesignType(&fdt, f.Type.Elem(), aref, recf); err != nil {
-					return fmt.Errorf("%q.%s: %s", t.Name(), f.Name, err)
+					return fmt.Errorf("%q.%s: %w", t.Name(), f.Name, err)
 				}
 				if expr.IsArray(fdt) {
 					return fmt.Errorf("%s: field of type pointer to slice are not supported, use slice instead", rec.path)
@@ -495,8 +501,8 @@ func buildDesignType(dt *expr.DataType, t reflect.Type, ref expr.DataType, recs 
 				if isPrimitive(f.Type) {
 					required = append(required, atn)
 				}
-				if err := buildDesignType(&fdt, f.Type, aref, rec.append("."+f.Name)); err != nil {
-					return fmt.Errorf("%q.%s: %s", t.Name(), f.Name, err)
+				if err := buildDesignType(&fdt, f.Type, aref, appendPath(rec, "."+f.Name)); err != nil {
+					return fmt.Errorf("%q.%s: %w", t.Name(), f.Name, err)
 				}
 			}
 			name := atn
@@ -533,8 +539,15 @@ func attributeName(obj *expr.Object, name string) (string, string) {
 	if obj == nil {
 		return name, ""
 	}
-	// first look for a "struct.field.external" meta
+	// first look for a "struct:field:external" meta
 	for _, nat := range *obj {
+		if m := nat.Attribute.Meta["struct:field:external"]; len(m) > 0 {
+			if m[0] == name {
+				return nat.Name, name
+			}
+		}
+	}
+	for _, nat := range *obj { // Deprecated syntax. Only present for backward compatibility.
 		if m := nat.Attribute.Meta["struct.field.external"]; len(m) > 0 {
 			if m[0] == name {
 				return nat.Name, name
@@ -613,7 +626,7 @@ type compRec struct {
 	seen map[string]struct{}
 }
 
-func (r compRec) append(p string) compRec {
+func appendCompPath(r compRec, p string) compRec {
 	r.path += p
 	return r
 }
@@ -650,7 +663,7 @@ func compatible(from expr.DataType, to reflect.Type, recs ...compRec) error {
 		return compatible(
 			expr.AsArray(from).ElemType.Type,
 			to.Elem(),
-			rec.append("[0]"),
+			appendCompPath(rec, "[0]"),
 		)
 	}
 
@@ -661,14 +674,14 @@ func compatible(from expr.DataType, to reflect.Type, recs ...compRec) error {
 		if err := compatible(
 			expr.AsMap(from).ElemType.Type,
 			to.Elem(),
-			rec.append(".value"),
+			appendCompPath(rec, ".value"),
 		); err != nil {
 			return err
 		}
 		return compatible(
 			expr.AsMap(from).KeyType.Type,
 			to.Key(),
-			rec.append(".key"),
+			appendCompPath(rec, ".key"),
 		)
 	}
 
@@ -684,18 +697,22 @@ func compatible(from expr.DataType, to reflect.Type, recs ...compRec) error {
 				ok    bool
 				field reflect.StructField
 			)
-			{
-				if ef, k := nat.Attribute.Meta["struct.field.external"]; k {
-					fname = ef[0]
-					if fname == "-" {
-						continue
-					}
-					field, ok = to.FieldByName(ef[0])
-				} else {
-					ef := codegen.Goify(ma.ElemName(nat.Name), true)
-					fname = ef
-					field, ok = to.FieldByName(ef)
+			if ef, k := nat.Attribute.Meta["struct:field:external"]; k {
+				fname = ef[0]
+				if fname == "-" {
+					continue
 				}
+				field, ok = to.FieldByName(ef[0])
+			} else if ef, k := nat.Attribute.Meta["struct.field.external"]; k { // Deprecated syntax. Only present for backward compatibility.
+				fname = ef[0]
+				if fname == "-" {
+					continue
+				}
+				field, ok = to.FieldByName(ef[0])
+			} else {
+				ef := codegen.Goify(ma.ElemName(nat.Name), true)
+				fname = ef
+				field, ok = to.FieldByName(ef)
 			}
 			if !ok {
 				return fmt.Errorf("types don't match: could not find field %q of external type %q matching attribute %q of type %q",
@@ -704,7 +721,7 @@ func compatible(from expr.DataType, to reflect.Type, recs ...compRec) error {
 			err := compatible(
 				nat.Attribute.Type,
 				field.Type,
-				rec.append("."+fname),
+				appendCompPath(rec, "."+fname),
 			)
 			if err != nil {
 				return err
@@ -725,27 +742,3 @@ func compatible(from expr.DataType, to reflect.Type, recs ...compRec) error {
 
 	return fmt.Errorf("types don't match: type of %s is %s but type of corresponding attribute is %s", rec.path, toName, from.Name())
 }
-
-// input: convertData
-const convertT = `{{ printf "%s creates an instance of %s initialized from t." .Name .TypeName | comment }}
-func (t {{ .ReceiverTypeRef }}) {{ .Name }}() {{ .TypeRef }} {
-    {{ .Code }}
-    return v
-}
-`
-
-// input: convertData
-const createT = `{{ printf "%s initializes t from the fields of v" .Name | comment }}
-func (t {{ .ReceiverTypeRef }}) {{ .Name }}(v {{ .TypeRef }}) {
-	{{ .Code }}
-	*t = *temp
-}
-`
-
-// input: TransformFunctionData
-const transformHelperT = `{{ printf "%s builds a value of type %s from a value of type %s." .Name .ResultTypeRef .ParamTypeRef | comment }}
-func {{ .Name }}(v {{ .ParamTypeRef }}) {{ .ResultTypeRef }} {
-        {{ .Code }}
-        return res
-}
-`

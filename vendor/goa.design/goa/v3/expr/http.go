@@ -29,6 +29,9 @@ type (
 		Services []*HTTPServiceExpr
 		// Errors lists the error HTTP responses.
 		Errors []*HTTPErrorExpr
+		// SSE contains the Server-Sent Events configuration for all
+		// streaming endpoints in the API.
+		SSE *HTTPSSEExpr
 	}
 )
 
@@ -71,7 +74,7 @@ func (h *HTTPExpr) ServiceFor(s *ServiceExpr) *HTTPServiceExpr {
 }
 
 // EvalName returns the name printed in case of evaluation error.
-func (h *HTTPExpr) EvalName() string {
+func (*HTTPExpr) EvalName() string {
 	return "API HTTP"
 }
 

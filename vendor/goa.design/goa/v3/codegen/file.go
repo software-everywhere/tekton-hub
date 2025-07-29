@@ -48,9 +48,9 @@ type (
 		// renders the section text.
 		Source string
 		// FuncMap lists the functions used to render the templates.
-		FuncMap map[string]interface{}
+		FuncMap map[string]any
 		// Data used as input of template.
-		Data interface{}
+		Data any
 	}
 )
 
@@ -82,14 +82,14 @@ func (f *File) Render(dir string) (string, error) {
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
 		return "", err
 	}
 
 	file, err := os.OpenFile(
 		path,
 		os.O_CREATE|os.O_APPEND|os.O_WRONLY,
-		0644,
+		0600,
 	)
 	if err != nil {
 		return "", err
@@ -165,7 +165,9 @@ func finalizeGoSource(path string) error {
 	if err := format.Node(w, fset, file); err != nil {
 		return err
 	}
-	w.Close()
+	if err := w.Close(); err != nil {
+		return err
+	}
 
 	// Format code using goimport standard
 	bs, err := os.ReadFile(path)
