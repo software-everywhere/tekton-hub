@@ -58,17 +58,16 @@ const (
 //
 // Example:
 //
-//    Attribute("string", String, func() {
-//        Enum("this", "that", "and this")
-//    })
+//	Attribute("string", String, func() {
+//	    Enum("this", "that", "and this")
+//	})
 //
-//    Attribute("array", ArrayOf(Int), func() {
-//        Elem(func() {
-//            Enum(1, 2, 3, 4, 5)  // Sets possible values for array elements
-//        })
-//    })
-//
-func Enum(vals ...interface{}) {
+//	Attribute("array", ArrayOf(Int), func() {
+//	    Elem(func() {
+//	        Enum(1, 2, 3, 4, 5)  // Sets possible values for array elements
+//	    })
+//	})
+func Enum(vals ...any) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		for i, v := range vals {
 			// When can a.Type be nil? glad you asked
@@ -99,7 +98,7 @@ func Enum(vals ...interface{}) {
 			if a.Validation == nil {
 				a.Validation = &expr.ValidationExpr{}
 			}
-			a.Validation.Values = make([]interface{}, len(vals))
+			a.Validation.Values = make([]any, len(vals))
 			for i, v := range vals {
 				switch actual := v.(type) {
 				case expr.MapVal:
@@ -144,9 +143,9 @@ func Enum(vals ...interface{}) {
 //
 // Example:
 //
-//    Attribute("created_at", String, func() {
-//        Format(FormatDateTime)
-//    })
+//	Attribute("created_at", String, func() {
+//	    Format(FormatDateTime)
+//	})
 func Format(f expr.ValidationFormat) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		if !a.IsSupportedValidationFormat(f) {
@@ -158,7 +157,7 @@ func Format(f expr.ValidationFormat) {
 			if a.Validation == nil {
 				a.Validation = &expr.ValidationExpr{}
 			}
-			a.Validation.Format = expr.ValidationFormat(f)
+			a.Validation.Format = f
 		}
 	}
 }
@@ -168,10 +167,9 @@ func Format(f expr.ValidationFormat) {
 //
 // Example:
 //
-//    Attribute("pattern", String, func() {
-//        Pattern("^[A-Z].*[0-9]$")
-//    })
-//
+//	Attribute("pattern", String, func() {
+//	    Pattern("^[A-Z].*[0-9]$")
+//	})
 func Pattern(p string) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		if a.Type != nil && a.Type.Kind() != expr.StringKind {
@@ -195,18 +193,16 @@ func Pattern(p string) {
 //
 // Example:
 //
-//    Attribute("float", float32, func() {
-//        ExclusiveMinimum(100)
-//    })
-//
-func ExclusiveMinimum(val interface{}) {
+//	Attribute("float", float32, func() {
+//	    ExclusiveMinimum(100)
+//	})
+func ExclusiveMinimum(val any) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		if a.Type != nil &&
 			a.Type.Kind() != expr.IntKind && a.Type.Kind() != expr.UIntKind &&
 			a.Type.Kind() != expr.Int32Kind && a.Type.Kind() != expr.UInt32Kind &&
 			a.Type.Kind() != expr.Int64Kind && a.Type.Kind() != expr.UInt64Kind &&
 			a.Type.Kind() != expr.Float32Kind && a.Type.Kind() != expr.Float64Kind {
-
 			incompatibleAttributeType("exclusiveMinimum", a.Type.Name(), "a number")
 		} else {
 			var f float64
@@ -237,18 +233,16 @@ func ExclusiveMinimum(val interface{}) {
 //
 // Example:
 //
-//    Attribute("integer", Int, func() {
-//        Minimum(100)
-//    })
-//
-func Minimum(val interface{}) {
+//	Attribute("integer", Int, func() {
+//	    Minimum(100)
+//	})
+func Minimum(val any) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		if a.Type != nil &&
 			a.Type.Kind() != expr.IntKind && a.Type.Kind() != expr.UIntKind &&
 			a.Type.Kind() != expr.Int32Kind && a.Type.Kind() != expr.UInt32Kind &&
 			a.Type.Kind() != expr.Int64Kind && a.Type.Kind() != expr.UInt64Kind &&
 			a.Type.Kind() != expr.Float32Kind && a.Type.Kind() != expr.Float64Kind {
-
 			incompatibleAttributeType("minimum", a.Type.Name(), "a number")
 		} else {
 			var f float64
@@ -279,18 +273,16 @@ func Minimum(val interface{}) {
 //
 // Example:
 //
-//    Attribute("float", float32, func() {
-//        ExclusiveMaximum(100)
-//    })
-//
-func ExclusiveMaximum(val interface{}) {
+//	Attribute("float", float32, func() {
+//	    ExclusiveMaximum(100)
+//	})
+func ExclusiveMaximum(val any) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		if a.Type != nil &&
 			a.Type.Kind() != expr.IntKind && a.Type.Kind() != expr.UIntKind &&
 			a.Type.Kind() != expr.Int32Kind && a.Type.Kind() != expr.UInt32Kind &&
 			a.Type.Kind() != expr.Int64Kind && a.Type.Kind() != expr.UInt64Kind &&
 			a.Type.Kind() != expr.Float32Kind && a.Type.Kind() != expr.Float64Kind {
-
 			incompatibleAttributeType("exclusiveMaximum", a.Type.Name(), "a number")
 		} else {
 			var f float64
@@ -321,18 +313,16 @@ func ExclusiveMaximum(val interface{}) {
 //
 // Example:
 //
-//    Attribute("integer", Int, func() {
-//        Maximum(100)
-//    })
-//
-func Maximum(val interface{}) {
+//	Attribute("integer", Int, func() {
+//	    Maximum(100)
+//	})
+func Maximum(val any) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		if a.Type != nil &&
 			a.Type.Kind() != expr.IntKind && a.Type.Kind() != expr.UIntKind &&
 			a.Type.Kind() != expr.Int32Kind && a.Type.Kind() != expr.UInt32Kind &&
 			a.Type.Kind() != expr.Int64Kind && a.Type.Kind() != expr.UInt64Kind &&
 			a.Type.Kind() != expr.Float32Kind && a.Type.Kind() != expr.Float64Kind {
-
 			incompatibleAttributeType("maximum", a.Type.Name(), "an integer or a number")
 		} else {
 			var f float64
@@ -363,16 +353,15 @@ func Maximum(val interface{}) {
 //
 // Example:
 //
-//    Attribute("map", MapOf(String, String), func() {
-//        MinLength(10)      // min key-values in map
-//        Key(func() {
-//            MinLength(1)   // min length of map key
-//        })
-//        Elem(func() {
-//            MinLength(5)   // min length of map elements
-//        })
-//    })
-//
+//	Attribute("map", MapOf(String, String), func() {
+//	    MinLength(10)      // min key-values in map
+//	    Key(func() {
+//	        MinLength(1)   // min length of map key
+//	    })
+//	    Elem(func() {
+//	        MinLength(5)   // min length of map elements
+//	    })
+//	})
 func MinLength(val int) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		if a.Type != nil {
@@ -381,7 +370,6 @@ func MinLength(val int) {
 				kind != expr.StringKind &&
 				kind != expr.ArrayKind &&
 				kind != expr.MapKind {
-
 				incompatibleAttributeType("minimum length", a.Type.Name(), "a string or an array")
 				return
 			}
@@ -398,13 +386,12 @@ func MinLength(val int) {
 //
 // Example:
 //
-//    Attribute("array", ArrayOf(String), func() {
-//        MaxLength(200)    // max array length
-//        Elem(func() {
-//            MaxLength(5)  // max length of each array element
-//        })
-//    })
-//
+//	Attribute("array", ArrayOf(String), func() {
+//	    MaxLength(200)    // max array length
+//	    Elem(func() {
+//	        MaxLength(5)  // max length of each array element
+//	    })
+//	})
 func MaxLength(val int) {
 	if a, ok := eval.Current().(*expr.AttributeExpr); ok {
 		if a.Type != nil {
@@ -413,7 +400,6 @@ func MaxLength(val int) {
 				kind != expr.StringKind &&
 				kind != expr.ArrayKind &&
 				kind != expr.MapKind {
-
 				incompatibleAttributeType("maximum length", a.Type.Name(), "a string or an array")
 				return
 			}
@@ -430,12 +416,11 @@ func MaxLength(val int) {
 //
 // Example:
 //
-//    var _ = Type("MyType", func() {
-//        Attribute("string", String)
-//        Attribute("int", Integer)
-//        Required("string", "int")
-//    })
-//
+//	var _ = Type("MyType", func() {
+//	    Attribute("string", String)
+//	    Attribute("int", Integer)
+//	    Required("string", "int")
+//	})
 func Required(names ...string) {
 	var at *expr.AttributeExpr
 

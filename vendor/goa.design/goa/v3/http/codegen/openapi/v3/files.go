@@ -16,7 +16,7 @@ func Files(root *expr.RootExpr) ([]*codegen.File, error) {
 	spec := New(root)
 	jsonSection := &codegen.SectionTemplate{
 		Name:    "openapi_v3",
-		FuncMap: template.FuncMap{"toJSON": toJSON},
+		FuncMap: template.FuncMap{"toJSON": toJSON(root.API.Meta)},
 		Source:  "{{ toJSON .}}",
 		Data:    spec,
 	}
@@ -39,15 +39,25 @@ func Files(root *expr.RootExpr) ([]*codegen.File, error) {
 	}, nil
 }
 
-func toJSON(d interface{}) string {
-	b, err := json.Marshal(d)
-	if err != nil {
-		panic("openapi: " + err.Error()) // bug
+func toJSON(meta expr.MetaExpr) func(any) string {
+	prefix, p := meta.Last("openapi:json:prefix")
+	indent, i := meta.Last("openapi:json:indent")
+	marshal := json.Marshal
+	if p || i {
+		marshal = func(v any) ([]byte, error) {
+			return json.MarshalIndent(v, prefix, indent)
+		}
 	}
-	return string(b)
+	return func(d any) string {
+		b, err := marshal(d)
+		if err != nil {
+			panic("openapi: " + err.Error()) // bug
+		}
+		return string(b)
+	}
 }
 
-func toYAML(d interface{}) string {
+func toYAML(d any) string {
 	b, err := yaml.Marshal(d)
 	if err != nil {
 		panic("openapi: " + err.Error()) // bug

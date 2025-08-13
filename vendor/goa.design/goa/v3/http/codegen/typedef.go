@@ -12,11 +12,11 @@ import (
 // It differs from the function defined in the codegen package in the following
 // ways:
 //
-//    - It defines marshaler tags on each fields using the HTTP element names.
+//   - It defines marshaler tags on each fields using the HTTP element names.
 //
-//    - It produced fields with pointers even if the corresponding attribute is
-//      required when ptr is true so that the generated code may validate
-//      explicitly.
+//   - It produced fields with pointers even if the corresponding attribute is
+//     required when ptr is true so that the generated code may validate
+//     explicitly.
 //
 // useDefault directs whether fields holding primitive types with default values
 // should hold pointers when ptr is false. If it is true then the fields are
@@ -51,7 +51,7 @@ func goTypeDef(scope *codegen.NameScope, att *expr.AttributeExpr, ptr, useDefaul
 		ss = append(ss, "struct {")
 		ma := expr.NewMappedAttributeExpr(att)
 		mat := ma.Attribute()
-		codegen.WalkMappedAttr(ma, func(name, elem string, required bool, at *expr.AttributeExpr) error {
+		codegen.WalkMappedAttr(ma, func(name, elem string, _ bool, at *expr.AttributeExpr) error { // nolint: errcheck
 			var (
 				fn   string
 				tdef string
@@ -102,8 +102,19 @@ func attributeTags(parent, att *expr.AttributeExpr, t string, optional bool) str
 		return tags
 	}
 	var o string
-	if optional {
+	// Always use omitempty for JSON-RPC ID attributes, even when required
+	// since it is part of a different top-level field in the transport
+	if optional || isJSONRPCID(att) {
 		o = ",omitempty"
 	}
 	return fmt.Sprintf(" `form:\"%s%s\" json:\"%s%s\" xml:\"%s%s\"`", t, o, t, o, t, o)
+}
+
+// isJSONRPCID checks if the attribute is marked as a JSON-RPC ID attribute
+func isJSONRPCID(att *expr.AttributeExpr) bool {
+	if att.Meta == nil {
+		return false
+	}
+	_, ok := att.Meta["jsonrpc:id"]
+	return ok
 }
