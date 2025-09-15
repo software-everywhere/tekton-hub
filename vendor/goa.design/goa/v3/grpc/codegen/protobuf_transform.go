@@ -37,6 +37,9 @@ type unionData struct {
 	SourceValues        []*expr.NamedAttributeExpr
 	TargetValues        []*expr.NamedAttributeExpr
 	SourceValueTypeRefs []string
+	// TargetWrapperRefs holds wrapper type refs used when assigning from
+	// protobuf to Go union (proto -> Go). Empty string means no wrapper.
+	TargetWrapperRefs []string
 }
 
 var (
@@ -55,11 +58,14 @@ var (
 
 // NOTE: can't initialize inline because https://github.com/golang/go/issues/1817
 func init() {
-	fm := template.FuncMap{"transformAttribute": transformAttribute, "convertType": convertType}
-	transformGoArrayT = template.Must(template.New("transformGoArray").Funcs(fm).Parse(transformGoArrayTmpl))
-	transformGoMapT = template.Must(template.New("transformGoMap").Funcs(fm).Parse(transformGoMapTmpl))
-	transformGoUnionToProtoT = template.Must(template.New("transformGoUnionToProto").Funcs(fm).Parse(transformGoUnionToProtoTmpl))
-	transformGoUnionFromProtoT = template.Must(template.New("transformGoUnionFromProto").Funcs(fm).Parse(transformGoUnionFromProtoTmpl))
+	fm := template.FuncMap{
+		"transformAttribute": transformAttribute,
+		"convertType":        convertType,
+	}
+	transformGoArrayT = template.Must(template.New("transformGoArray").Funcs(fm).Parse(grpcTemplates.Read(grpcTransformGoArrayT)))
+	transformGoMapT = template.Must(template.New("transformGoMap").Funcs(fm).Parse(grpcTemplates.Read(grpcTransformGoMapT)))
+	transformGoUnionToProtoT = template.Must(template.New("transformGoUnionToProto").Funcs(fm).Parse(grpcTemplates.Read(grpcTransformGoUnionToProtoT)))
+	transformGoUnionFromProtoT = template.Must(template.New("transformGoUnionFromProto").Funcs(fm).Parse(grpcTemplates.Read(grpcTransformGoUnionFromProtoT)))
 }
 
 // protoBufTransform produces Go code to initialize a data structure defined
@@ -85,12 +91,12 @@ func protoBufTransform(source, target *expr.AttributeExpr, sourceVar, targetVar 
 	if proto {
 		target = expr.DupAtt(target)
 		removeMeta(target)
-		ta.TransformAttrs.Prefix = "svc"
+		ta.Prefix = "svc"
 		ta.proto = true
 	} else {
 		source = expr.DupAtt(source)
 		removeMeta(source)
-		ta.TransformAttrs.Prefix = "protobuf"
+		ta.Prefix = "protobuf"
 		ta.proto = false
 	}
 
@@ -107,13 +113,15 @@ func protoBufTransform(source, target *expr.AttributeExpr, sourceVar, targetVar 
 	return strings.TrimRight(code, "\n"), funcs, nil
 }
 
-// removeMeta removes the meta attributes from the given attribute. This is
-// needed to make sure that any field name overridding is removed when
-// generating protobuf types (as protogen itself won't honor these overrides).
+// removeMeta removes meta attributes from the given attribute that cannot be
+// honored. This is needed to make sure that any field name overridding is
+// removed when generating protobuf types (as protogen itself won't honor these
+// overrides).
 func removeMeta(att *expr.AttributeExpr) {
 	_ = codegen.Walk(att, func(a *expr.AttributeExpr) error {
 		delete(a.Meta, "struct:field:name")
 		delete(a.Meta, "struct:field:external")
+		delete(a.Meta, "struct.field.external") // Deprecated syntax. Only present for backward compatibility.
 		return nil
 	})
 }
@@ -182,6 +190,10 @@ func transformAttribute(source, target *expr.AttributeExpr, sourceVar, targetVar
 	}
 	if err != nil {
 		return "", err
+	}
+	// Ensure code ends with newline for proper formatting when used in templates
+	if code != "" && !strings.HasSuffix(code, "\n") {
+		code += "\n"
 	}
 	return initCode + code, nil
 }
@@ -266,7 +278,7 @@ func transformObject(source, target *expr.AttributeExpr, sourceVar, targetVar st
 		assign = ":="
 	}
 	tname := ta.TargetCtx.Scope.Name(target, ta.TargetCtx.Pkg(target), ta.TargetCtx.Pointer, ta.TargetCtx.UseDefault)
-	buffer.WriteString(fmt.Sprintf("%s %s %s%s{%s}\n", targetVar, assign, deref, tname, initCode))
+	fmt.Fprintf(buffer, "%s %s %s%s{%s}\n", targetVar, assign, deref, tname, initCode)
 	buffer.WriteString(postInitCode)
 
 	// iterate through attributes to initialize rest of the struct fields and
@@ -431,8 +443,14 @@ func transformArray(source, target *expr.Array, sourceVar, targetVar string, new
 			return "", err
 		}
 	}
+	valVar := "val"
+	if obj := expr.AsObject(src.Type); obj != nil {
+		if len(*obj) == 0 {
+			valVar = ""
+		}
+	}
 
-	data := map[string]interface{}{
+	data := map[string]any{
 		"ElemTypeRef":    targetRef,
 		"SourceElem":     src,
 		"TargetElem":     tgt,
@@ -441,6 +459,7 @@ func transformArray(source, target *expr.Array, sourceVar, targetVar string, new
 		"NewVar":         newVar,
 		"TransformAttrs": ta,
 		"LoopVar":        string(rune(105 + strings.Count(targetVar, "["))),
+		"ValVar":         valVar,
 	}
 	var buf bytes.Buffer
 	if err := transformGoArrayT.Execute(&buf, data); err != nil {
@@ -508,7 +527,7 @@ func transformMap(source, target *expr.Map, sourceVar, targetVar string, newVar 
 			return "", err
 		}
 	}
-	data := map[string]interface{}{
+	data := map[string]any{
 		"KeyTypeRef":     targetKeyRef,
 		"ElemTypeRef":    targetElemRef,
 		"SourceKey":      source.KeyType,
@@ -547,7 +566,7 @@ func transformUnionToProto(source, target *expr.AttributeExpr, sourceVar, target
 		targetValueTypeNames[i] = ta.message + "_" + fieldName
 	}
 
-	data := map[string]interface{}{
+	data := map[string]any{
 		"SourceVar":            sourceVar,
 		"TargetVar":            targetVar,
 		"SourceValueTypeRefs":  tdata.SourceValueTypeRefs,
@@ -578,7 +597,7 @@ func transformUnionFromProto(source, target *expr.AttributeExpr, sourceVar, targ
 		sourceFieldNames[i] = fieldName
 	}
 
-	data := map[string]interface{}{
+	data := map[string]any{
 		"SourceVar":           sourceVar,
 		"TargetVar":           targetVar,
 		"SourceValueTypeRefs": tdata.SourceValueTypeRefs,
@@ -586,6 +605,7 @@ func transformUnionFromProto(source, target *expr.AttributeExpr, sourceVar, targ
 		"SourceValues":        tdata.SourceValues,
 		"TargetValues":        tdata.TargetValues,
 		"TransformAttrs":      ta,
+		"TargetWrapperRefs":   tdata.TargetWrapperRefs,
 	}
 	var buf bytes.Buffer
 	if err := transformGoUnionFromProtoT.Execute(&buf, data); err != nil {
@@ -629,7 +649,7 @@ func convertType(src, tgt *expr.AttributeExpr, srcPtr bool, tgtPtr bool, srcVar 
 // representation to another.
 // NOTE: For Int and UInt kinds, protocol buffer Go compiler generates
 // int32 and uint32 respectively whereas Goa generates int and uint.
-func convertPrimitiveToProto(src, tgt *expr.AttributeExpr, srcPtr, tgtPtr bool, srcVar string, ta *transformAttrs) string {
+func convertPrimitiveToProto(_, tgt *expr.AttributeExpr, srcPtr, _ bool, srcVar string, _ *transformAttrs) string {
 	tgtType := protoBufNativeGoTypeName(tgt.Type)
 	if srcPtr {
 		srcVar = "*" + srcVar
@@ -637,7 +657,7 @@ func convertPrimitiveToProto(src, tgt *expr.AttributeExpr, srcPtr, tgtPtr bool, 
 	return fmt.Sprintf("%s(%s)", tgtType, srcVar)
 }
 
-func convertPrimitiveFromProto(src, tgt *expr.AttributeExpr, srcPtr, tgtPtr bool, srcVar string, ta *transformAttrs) string {
+func convertPrimitiveFromProto(_, tgt *expr.AttributeExpr, srcPtr, _ bool, srcVar string, ta *transformAttrs) string {
 	tgtType, _ := codegen.GetMetaType(tgt)
 	if tgtType == "" {
 		tgtType = ta.TargetCtx.Scope.Ref(tgt, ta.TargetCtx.Pkg(tgt))
@@ -658,12 +678,125 @@ func transformUnionData(source, target *expr.AttributeExpr, ta *transformAttrs) 
 	copy(tgtValues, tgt.Values)
 
 	sourceValueTypeRefs := make([]string, len(src.Values))
-	for i, v := range src.Values {
-		if ta.proto {
-			sourceValueTypeRefs[i] = ta.SourceCtx.Scope.Ref(v.Attribute, ta.SourceCtx.Pkg(v.Attribute))
-		} else {
+	targetWrapperRefs := make([]string, len(src.Values))
+	if ta.proto {
+		// Go -> protobuf: switch on Go union member types. Use per-branch wrappers
+		// when needed (duplicate underlying types or cross-package members).
+		unionPkg := ta.SourceCtx.Pkg(source)
+		// Prefer a common member package if all member user types share one (e.g., shared unions).
+		samePkg := true
+		commonPkg := ""
+		for _, v := range src.Values {
+			ut, ok := v.Attribute.Type.(expr.UserType)
+			if !ok {
+				samePkg = false
+				break
+			}
+			if loc := codegen.UserTypeLocation(ut); loc != nil {
+				if commonPkg == "" {
+					commonPkg = loc.PackageName()
+				} else if commonPkg != loc.PackageName() {
+					samePkg = false
+					break
+				}
+			} else {
+				samePkg = false
+				break
+			}
+		}
+		counts := make(map[string]int)
+		for _, v := range src.Values {
+			ref := ta.SourceCtx.Scope.Ref(v.Attribute, ta.SourceCtx.Pkg(v.Attribute))
+			counts[ref]++
+		}
+		for i, v := range src.Values {
+			baseRef := ta.SourceCtx.Scope.Ref(v.Attribute, ta.SourceCtx.Pkg(v.Attribute))
+			useWrapper := counts[baseRef] > 1
+			memberPkg := ""
+			if ut, ok := v.Attribute.Type.(expr.UserType); ok {
+				if loc := codegen.UserTypeLocation(ut); loc != nil {
+					memberPkg = loc.PackageName()
+					if memberPkg != unionPkg {
+						useWrapper = true
+					}
+				}
+			} else {
+				// Non-user types are represented via per-branch defined types.
+				useWrapper = true
+			}
+			if useWrapper {
+				w := codegen.Goify(src.Name(), true) + codegen.Goify(v.Name, true)
+				pkg := unionPkg
+				if samePkg && commonPkg != "" {
+					pkg = commonPkg
+				} else if pkg == "" {
+					pkg = memberPkg
+				}
+				if pkg != "" {
+					sourceValueTypeRefs[i] = pkg + "." + w
+				} else {
+					sourceValueTypeRefs[i] = w
+				}
+			} else {
+				sourceValueTypeRefs[i] = baseRef
+			}
+		}
+	} else {
+		// Protobuf -> Go: switch on protobuf oneof variants and cast converted
+		// value into Go-side wrappers when required.
+		for i, v := range src.Values {
 			fieldName := ta.SourceCtx.Scope.Field(v.Attribute, v.Name, true)
 			sourceValueTypeRefs[i] = ta.message + "_" + fieldName
+		}
+		unionPkg := ta.TargetCtx.Pkg(target)
+		// Prefer a common member package for wrappers if all target values share it (e.g., shared user-type unions).
+		samePkg := true
+		commonPkg := ""
+		for _, tv := range tgt.Values {
+			ut, ok := tv.Attribute.Type.(expr.UserType)
+			if !ok {
+				samePkg = false
+				break
+			}
+			if loc := codegen.UserTypeLocation(ut); loc != nil {
+				if commonPkg == "" {
+					commonPkg = loc.PackageName()
+				} else if commonPkg != loc.PackageName() {
+					samePkg = false
+					break
+				}
+			} else {
+				samePkg = false
+				break
+			}
+		}
+		counts := make(map[string]int)
+		for _, tv := range tgt.Values {
+			r := ta.TargetCtx.Scope.Ref(tv.Attribute, ta.TargetCtx.Pkg(tv.Attribute))
+			counts[r]++
+		}
+		for i, tv := range tgt.Values {
+			baseRef := ta.TargetCtx.Scope.Ref(tv.Attribute, ta.TargetCtx.Pkg(tv.Attribute))
+			useWrapper := counts[baseRef] > 1
+			if ut, ok := tv.Attribute.Type.(expr.UserType); ok {
+				if loc := codegen.UserTypeLocation(ut); loc != nil && loc.PackageName() != unionPkg {
+					useWrapper = true
+				}
+			} else {
+				useWrapper = true
+			}
+			if useWrapper {
+				w := codegen.Goify(tgt.Name(), true) + codegen.Goify(tv.Name, true)
+				pkg := unionPkg
+				if samePkg && commonPkg != "" {
+					pkg = commonPkg
+				}
+				if pkg != "" {
+					targetWrapperRefs[i] = pkg + "." + w
+				} else {
+					targetWrapperRefs[i] = w
+				}
+			}
 		}
 	}
 	return &unionData{
@@ -672,6 +805,7 @@ func transformUnionData(source, target *expr.AttributeExpr, ta *transformAttrs) 
 		SourceValues:        srcValues,
 		TargetValues:        tgtValues,
 		SourceValueTypeRefs: sourceValueTypeRefs,
+		TargetWrapperRefs:   targetWrapperRefs,
 	}
 }
 
@@ -897,6 +1031,20 @@ func transformHelperName(source, target *expr.AttributeExpr, ta *transformAttrs)
 		prefix string
 	)
 	{
+		// Do not consider package overrides for protogen generated types
+		if ta.proto {
+			target = expr.DupAtt(target)
+			codegen.Walk(target, func(att *expr.AttributeExpr) error { // nolint: errcheck
+				delete(att.Meta, "struct:pkg:path")
+				return nil
+			})
+		} else {
+			source = expr.DupAtt(source)
+			codegen.Walk(source, func(att *expr.AttributeExpr) error { // nolint: errcheck
+				delete(att.Meta, "struct:pkg:path")
+				return nil
+			})
+		}
 		sname = codegen.Goify(ta.SourceCtx.Scope.Name(source, ta.SourceCtx.Pkg(source), ta.TargetCtx.Pointer, ta.TargetCtx.UseDefault), true)
 		tname = codegen.Goify(ta.TargetCtx.Scope.Name(target, ta.TargetCtx.Pkg(target), ta.TargetCtx.Pointer, ta.TargetCtx.UseDefault), true)
 		prefix = ta.Prefix
@@ -940,37 +1088,3 @@ func dupTransformAttrs(ta *transformAttrs) *transformAttrs {
 		message:        ta.message,
 	}
 }
-
-const (
-	transformGoArrayTmpl = `{{ .TargetVar }} {{ if .NewVar }}:={{ else }}={{ end }} make([]{{ .ElemTypeRef }}, len({{ .SourceVar }})) 
-for {{ .LoopVar }}, val := range {{ .SourceVar }} {
-  {{ transformAttribute .SourceElem .TargetElem "val" (printf "%s[%s]" .TargetVar .LoopVar) false .TransformAttrs -}}
-}
-`
-
-	transformGoMapTmpl = `{{ .TargetVar }} {{ if .NewVar }}:={{ else }}={{ end }} make(map[{{ .KeyTypeRef }}]{{ .ElemTypeRef }}, len({{ .SourceVar }}))
-for key, val := range {{ .SourceVar }} {
-  {{ transformAttribute .SourceKey .TargetKey "key" "tk" true .TransformAttrs -}}
-  {{ transformAttribute .SourceElem .TargetElem "val" (printf "tv%s" .LoopVar) true .TransformAttrs -}}
-  {{ .TargetVar }}[tk] = {{ printf "tv%s" .LoopVar }}
-}
-`
-
-	transformGoUnionToProtoTmpl = `switch src := {{ .SourceVar }}.(type) {
-{{- range $i, $ref := .SourceValueTypeRefs }}
-case {{ . }}:
-		{{- $val := (convertType (index $.SourceValues $i).Attribute (index $.TargetValues $i).Attribute false false "src" $.TransformAttrs) }}
-		{{ $.TargetVar }} = &{{ index $.TargetValueTypeNames $i }}{ {{ (index $.TargetFieldNames $i) }}: {{ $val }} }
-{{- end }}
-}
-`
-
-	transformGoUnionFromProtoTmpl = `switch val := {{ .SourceVar }}.(type) {
-{{- range $i, $ref := .SourceValueTypeRefs }}
-case {{ . }}:
-	{{- $field := (print "val." (index $.SourceFieldNames $i)) }}
-	{{ $.TargetVar }} = {{ convertType (index $.SourceValues $i).Attribute (index $.TargetValues $i).Attribute false false $field $.TransformAttrs }}
-{{- end }}
-}
-`
-)

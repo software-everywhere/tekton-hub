@@ -26,14 +26,14 @@ func (u *UserTypeExpr) ID() string {
 }
 
 // Kind implements DataKind.
-func (u *UserTypeExpr) Kind() Kind { return UserTypeKind }
+func (*UserTypeExpr) Kind() Kind { return UserTypeKind }
 
 // Name returns the type name.
 func (u *UserTypeExpr) Name() string {
 	if u.AttributeExpr == nil {
 		return u.TypeName
 	}
-	if n, ok := u.AttributeExpr.Meta["struct:type:name"]; ok {
+	if n, ok := u.Meta["struct:type:name"]; ok {
 		return n[0]
 	}
 	return u.TypeName
@@ -42,13 +42,13 @@ func (u *UserTypeExpr) Name() string {
 // Rename changes the type name to the given value.
 func (u *UserTypeExpr) Rename(n string) {
 	// Remember original name for example to generate friendly docs.
-	u.AttributeExpr.AddMeta("name:original", u.TypeName)
-	delete(u.AttributeExpr.Meta, "struct:type:name")
+	u.AddMeta("name:original", u.TypeName)
+	delete(u.Meta, "struct:type:name")
 	u.TypeName = n
 }
 
 // IsCompatible returns true if u describes the (Go) type of val.
-func (u *UserTypeExpr) IsCompatible(val interface{}) bool {
+func (u *UserTypeExpr) IsCompatible(val any) bool {
 	return u.Type == nil || u.Type.IsCompatible(val)
 }
 
@@ -82,21 +82,21 @@ func (u *UserTypeExpr) Hash() string {
 
 // Example produces an example for the user type which is JSON serialization
 // compatible.
-func (u *UserTypeExpr) Example(r *ExampleGenerator) interface{} {
+func (u *UserTypeExpr) Example(r *ExampleGenerator) any {
 	if ex := u.recExample(r); ex != nil {
 		return *ex
 	}
 	return nil
 }
 
-func (u *UserTypeExpr) recExample(r *ExampleGenerator) *interface{} {
+func (u *UserTypeExpr) recExample(r *ExampleGenerator) *any {
 	if ex, ok := r.PreviouslySeen(u.ID()); ok {
 		return ex
 	}
-	var ex interface{}
+	var ex any
 	pex := &ex
 	r.HaveSeen(u.ID(), pex)
-	actual := u.Type.Example(r)
+	actual := u.AttributeExpr.Example(r)
 	*pex = actual
 	return pex
 }

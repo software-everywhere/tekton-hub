@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"goa.design/goa/v3/codegen"
 	"goa.design/goa/v3/expr"
@@ -14,28 +15,41 @@ import (
 const (
 	// ProtoVersion is the protocol buffer version used to generate .proto files
 	ProtoVersion = "proto3"
+
+	// ProtoPrefix is the prefix added to the proto package name.
+	ProtoPrefix = "goagen"
 )
 
-// ProtoFiles returns a *.proto file for each gRPC service.
-func ProtoFiles(genpkg string, root *expr.RootExpr) []*codegen.File {
-	fw := make([]*codegen.File, len(root.API.GRPC.Services))
-	for i, svc := range root.API.GRPC.Services {
-		fw[i] = protoFile(genpkg, svc)
+// ProtoFiles returns the protobuf file for every gRPC service.
+func ProtoFiles(genpkg string, services *ServicesData) []*codegen.File {
+	fw := make([]*codegen.File, len(services.Root.API.GRPC.Services))
+	for i, svc := range services.Root.API.GRPC.Services {
+		fw[i] = protoFile(genpkg, svc, services)
 	}
 	return fw
 }
 
-func protoFile(genpkg string, svc *expr.GRPCServiceExpr) *codegen.File {
-	data := GRPCServices.Get(svc.Name())
+// protoFile returns the protobuf file defining the specified service.
+func protoFile(genpkg string, svc *expr.GRPCServiceExpr, services *ServicesData) *codegen.File {
+	data := services.Get(svc.Name())
 	svcName := data.Service.PathName
-	path := filepath.Join(codegen.Gendir, "grpc", svcName, pbPkgName, "goadesign_goagen_"+svcName+".proto")
+	parts := strings.Split(genpkg, "/")
+	var repoName string
+	if len(parts) > 1 {
+		repoName = parts[len(parts)-2]
+	} else {
+		repoName = parts[0]
+	}
+	// the filename is used by protoc to set the namespace so try to make it unique
+	fname := fmt.Sprintf("%s_%s_%s.proto", ProtoPrefix, repoName, svcName)
+	path := filepath.Join(codegen.Gendir, "grpc", svcName, pbPkgName, fname)
 
 	sections := []*codegen.SectionTemplate{
 		// header comments
 		{
 			Name:   "proto-header",
-			Source: protoHeaderT,
-			Data: map[string]interface{}{
+			Source: grpcTemplates.Read(grpcProtoHeaderT),
+			Data: map[string]any{
 				"Title":       fmt.Sprintf("%s protocol buffer definition", svc.Name()),
 				"ToolVersion": goa.Version(),
 			},
@@ -43,8 +57,8 @@ func protoFile(genpkg string, svc *expr.GRPCServiceExpr) *codegen.File {
 		// proto syntax and package
 		{
 			Name:   "proto-start",
-			Source: protoStartT,
-			Data: map[string]interface{}{
+			Source: grpcTemplates.Read(grpcProtoStartT),
+			Data: map[string]any{
 				"ProtoVersion": ProtoVersion,
 				"Pkg":          pkgName(svc, svcName),
 				"Imports":      data.ProtoImports,
@@ -53,20 +67,36 @@ func protoFile(genpkg string, svc *expr.GRPCServiceExpr) *codegen.File {
 		// service definition
 		{
 			Name:   "grpc-service",
-			Source: serviceT,
+			Source: grpcTemplates.Read(grpcServiceT),
 			Data:   data,
 		},
 	}
 
 	// message definition
 	for _, m := range data.Messages {
-		sections = append(sections, &codegen.SectionTemplate{Name: "grpc-message", Source: messageT, Data: m})
+		sections = append(sections, &codegen.SectionTemplate{
+			Name:   "grpc-message",
+			Source: grpcTemplates.Read(grpcMessageT),
+			Data:   m,
+		})
 	}
 
 	runProtoc := func(path string) error {
 		includes := svc.ServiceExpr.Meta["protoc:include"]
-		includes = append(includes, expr.Root.API.Meta["protoc:include"]...)
-		return protoc(path, includes)
+		includes = append(includes, services.Root.API.Meta["protoc:include"]...)
+
+		cmd := defaultProtocCmd
+		if c, ok := services.Root.API.Meta["protoc:cmd"]; ok {
+			cmd = c
+		}
+		if c, ok := svc.ServiceExpr.Meta["protoc:cmd"]; ok {
+			cmd = c
+		}
+		if len(cmd) == 0 {
+			return fmt.Errorf(`Meta("protoc:cmd"): must be given arguments`)
+		}
+
+		return protoc(cmd, path, includes)
 	}
 
 	return &codegen.File{
@@ -83,9 +113,13 @@ func pkgName(svc *expr.GRPCServiceExpr, svcName string) string {
 	return codegen.SnakeCase(svcName)
 }
 
-func protoc(path string, includes []string) error {
+var defaultProtocCmd = []string{expr.DefaultProtoc}
+
+func protoc(protocCmd []string, path string, includes []string) error {
 	dir := filepath.Dir(path)
-	os.MkdirAll(dir, 0777)
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return err
+	}
 
 	args := []string{
 		path,
@@ -98,53 +132,12 @@ func protoc(path string, includes []string) error {
 	for _, include := range includes {
 		args = append(args, "-I", include)
 	}
-	cmd := exec.Command("protoc", args...)
+	cmd := exec.Command(protocCmd[0], append(protocCmd[1:len(protocCmd):len(protocCmd)], args...)...)
 	cmd.Dir = filepath.Dir(path)
 
 	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to run protoc: %s: %s", err, output)
+		return fmt.Errorf("failed to run protoc: %w: %s", err, output)
 	}
 
 	return nil
 }
-
-const (
-	protoHeaderT = `{{ if .Title -}}
-// Code generated with goa {{ .ToolVersion }}, DO NOT EDIT.
-//
-// {{ .Title }}
-//
-// Command:
-{{ comment commandLine }}
-{{- end }}
-`
-
-	protoStartT = `
-syntax = {{ printf "%q" .ProtoVersion }};
-
-package {{ .Pkg }};
-
-option go_package = "/{{ .Pkg }}pb";
-{{- range .Imports }}
-import "{{ . }}";
-{{- end }}
-`
-
-	// input: ServiceData
-	serviceT = `
-{{ .Description | comment }}
-service {{ .Name }} {
-	{{- range .Endpoints }}
-	{{ if .Method.Description }}{{ .Method.Description | comment }}{{ end }}
-	{{- $serverStream := or (eq .Method.StreamKind 3) (eq .Method.StreamKind 4) }}
-	{{- $clientStream := or (eq .Method.StreamKind 2) (eq .Method.StreamKind 4) }}
-	rpc {{ .Method.VarName }} ({{ if $clientStream }}stream {{ end }}{{ .Request.Message.VarName }}) returns ({{ if $serverStream }}stream {{ end }}{{ .Response.Message.VarName }});
-	{{- end }}
-}
-`
-
-	// input: service.UserTypeData
-	messageT = `{{ comment .Description }}
-message {{ .VarName }}{{ .Def }}
-`
-)

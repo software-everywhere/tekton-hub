@@ -10,6 +10,9 @@ import (
 
 // ResponseCapture is a http.ResponseWriter which captures the response status
 // code and content length.
+//
+// Deprecated: this type is deprecated and will be removed in a future version
+// of Goa.
 type ResponseCapture struct {
 	http.ResponseWriter
 	StatusCode    int
@@ -17,6 +20,10 @@ type ResponseCapture struct {
 }
 
 // CaptureResponse creates a ResponseCapture that wraps the given ResponseWriter.
+//
+// Deprecated: Use OpenTelemetry instead, see for example
+// github.com/goadesign/clue. This function will be removed in a future version
+// of Goa.
 func CaptureResponse(w http.ResponseWriter) *ResponseCapture {
 	return &ResponseCapture{ResponseWriter: w}
 }
@@ -34,12 +41,9 @@ func (w *ResponseCapture) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// Flush implements the http.Flusher interface if the underlying response
-// writer supports it.
+// Flush call http.ResponseController Flush() method
 func (w *ResponseCapture) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // Push implements the http.Pusher interface if the underlying response
