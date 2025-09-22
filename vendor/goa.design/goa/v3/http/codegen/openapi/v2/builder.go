@@ -2,8 +2,10 @@ package openapiv2
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,9 +24,12 @@ func NewV2(root *expr.RootExpr, h *expr.HostExpr) (*V2, error) {
 	if err != nil {
 		// This should never happen because server expression must have been
 		// validated. If it does, then we must fix server validation.
-		return nil, fmt.Errorf("failed to parse server URL: %s", err)
+		return nil, fmt.Errorf("failed to parse server URL: %w", err)
 	}
 	host := u.Host
+	if !openapi.MustGenerate(root.API.Servers[0].Meta) || !openapi.MustGenerate(h.Meta) {
+		host = ""
+	}
 
 	basePath := root.API.HTTP.Path
 	if hasAbsoluteRoutes(root) {
@@ -51,7 +56,7 @@ func NewV2(root *expr.RootExpr, h *expr.HostExpr) (*V2, error) {
 		},
 		Host:                host,
 		BasePath:            basePath,
-		Paths:               make(map[string]interface{}),
+		Paths:               make(map[string]any),
 		Consumes:            root.API.HTTP.Consumes,
 		Produces:            root.API.HTTP.Produces,
 		Parameters:          paramMap,
@@ -60,20 +65,18 @@ func NewV2(root *expr.RootExpr, h *expr.HostExpr) (*V2, error) {
 		ExternalDocs:        openapi.DocsFromExpr(root.API.Docs, root.API.Meta),
 	}
 	for _, res := range root.API.HTTP.Services {
-		if !mustGenerate(res.Meta) || !mustGenerate(res.ServiceExpr.Meta) {
+		if !openapi.MustGenerate(res.Meta) || !openapi.MustGenerate(res.ServiceExpr.Meta) {
 			continue
 		}
-		for k, v := range openapi.ExtensionsFromExpr(res.Meta) {
-			s.Paths[k] = v
-		}
+		maps.Copy(s.Paths, openapi.ExtensionsFromExpr(res.Meta))
 		for _, fs := range res.FileServers {
-			if !mustGenerate(fs.Meta) || !mustGenerate(fs.Service.Meta) {
+			if !openapi.MustGenerate(fs.Meta) || !openapi.MustGenerate(fs.Service.Meta) {
 				continue
 			}
 			buildPathFromFileServer(s, root, fs)
 		}
 		for _, a := range res.HTTPEndpoints {
-			if !mustGenerate(a.Meta) || !mustGenerate(a.MethodExpr.Meta) {
+			if !openapi.MustGenerate(a.Meta) || !openapi.MustGenerate(a.MethodExpr.Meta) {
 				continue
 			}
 			for _, route := range a.Routes {
@@ -115,23 +118,11 @@ func defaultURI(h *expr.HostExpr) string {
 	return uri
 }
 
-// mustGenerate returns true if the meta indicates that a OpenAPI specification should be
-// generated, false otherwise.
-func mustGenerate(meta expr.MetaExpr) bool {
-	m, ok := meta.Last("openapi:generate")
-	if !ok {
-		m, ok = meta.Last("swagger:generate")
-	}
-	if ok && m == "false" {
-		return false
-	}
-	return true
-}
-
 // addScopeDescription generates and adds required scopes to the scheme's description.
 func addScopeDescription(scopes []*expr.ScopeExpr, sd *SecurityDefinition) {
 	// Generate scopes to add to description
-	lines := []string{}
+	lines := make([]string, 0, len(scopes))
+
 	for _, scope := range scopes {
 		lines = append(lines, fmt.Sprintf("  * `%s`: %s", scope.Name, scope.Description))
 	}
@@ -212,18 +203,18 @@ func securitySpecFromExpr(root *expr.RootExpr) map[string]*SecurityDefinition {
 func hasAbsoluteRoutes(root *expr.RootExpr) bool {
 	hasAbsoluteRoutes := false
 	for _, res := range root.API.HTTP.Services {
-		if !mustGenerate(res.Meta) || !mustGenerate(res.ServiceExpr.Meta) {
+		if !openapi.MustGenerate(res.Meta) || !openapi.MustGenerate(res.ServiceExpr.Meta) {
 			continue
 		}
 		for _, fs := range res.FileServers {
-			if !mustGenerate(fs.Meta) || !mustGenerate(fs.Service.Meta) {
+			if !openapi.MustGenerate(fs.Meta) || !openapi.MustGenerate(fs.Service.Meta) {
 				continue
 			}
 			hasAbsoluteRoutes = true
 			break
 		}
 		for _, a := range res.HTTPEndpoints {
-			if !mustGenerate(a.Meta) || !mustGenerate(a.MethodExpr.Meta) {
+			if !openapi.MustGenerate(a.Meta) || !openapi.MustGenerate(a.MethodExpr.Meta) {
 				continue
 			}
 			for _, ro := range a.Routes {
@@ -243,13 +234,23 @@ func hasAbsoluteRoutes(root *expr.RootExpr) bool {
 	return hasAbsoluteRoutes
 }
 
-func summaryFromExpr(name string, e *expr.HTTPEndpointExpr) string {
+func summaryFromExpr(name string, e *expr.HTTPEndpointExpr, meta expr.MetaExpr) string {
 	for n, mdata := range e.Meta {
 		if (n == "openapi:summary" || n == "swagger:summary") && len(mdata) > 0 {
 			return mdata[0]
 		}
 	}
 	for n, mdata := range e.MethodExpr.Meta {
+		if (n == "openapi:summary" || n == "swagger:summary") && len(mdata) > 0 {
+			return mdata[0]
+		}
+	}
+	for n, mdata := range e.Service.ServiceExpr.Meta {
+		if (n == "openapi:summary" || n == "swagger:summary") && len(mdata) > 0 {
+			return mdata[0]
+		}
+	}
+	for n, mdata := range meta {
 		if (n == "openapi:summary" || n == "swagger:summary") && len(mdata) > 0 {
 			return mdata[0]
 		}
@@ -274,14 +275,11 @@ func paramsFromExpr(params *expr.MappedAttributeExpr, path string) []*Parameter 
 		res       []*Parameter
 		wildcards = expr.ExtractHTTPWildcards(path)
 	)
-	codegen.WalkMappedAttr(params, func(n, pn string, required bool, at *expr.AttributeExpr) error {
+	codegen.WalkMappedAttr(params, func(n, pn string, required bool, at *expr.AttributeExpr) error { // nolint: errcheck
 		in := "query"
-		for _, w := range wildcards {
-			if n == w {
-				in = "path"
-				required = true
-				break
-			}
+		if slices.Contains(wildcards, n) {
+			in = "path"
+			required = true
 		}
 		param := paramFor(at, pn, in, required)
 		res = append(res, param)
@@ -291,30 +289,13 @@ func paramsFromExpr(params *expr.MappedAttributeExpr, path string) []*Parameter 
 }
 
 func paramsFromHeaders(endpoint *expr.HTTPEndpointExpr) []*Parameter {
-	params := []*Parameter{}
-	var (
-		rma = endpoint.Service.Params
-		ma  = endpoint.Headers
+	var params []*Parameter
 
-		merged *expr.MappedAttributeExpr
-	)
-	{
-		if rma == nil {
-			merged = ma
-		} else if ma == nil {
-			merged = rma
-		} else {
-			merged = expr.DupMappedAtt(rma)
-			merged.Merge(ma)
-		}
-	}
-
-	for _, n := range *expr.AsObject(merged.Type) {
-		header := n.Attribute
-		required := merged.IsRequiredNoDefault(n.Name)
-		p := paramFor(header, merged.ElemName(n.Name), "header", required)
-		params = append(params, p)
-	}
+	expr.WalkMappedAttr(endpoint.Headers, func(name, elem string, att *expr.AttributeExpr) error { // nolint: errcheck
+		required := endpoint.Headers.IsRequiredNoDefault(name)
+		params = append(params, paramFor(att, elem, "header", required))
+		return nil
+	})
 
 	// Add basic auth to headers
 	if att := expr.TaggedAttribute(endpoint.MethodExpr.Payload, "security:username"); att != "" {
@@ -372,9 +353,9 @@ func paramFor(at *expr.AttributeExpr, name, in string, required bool) *Parameter
 
 func itemsFromExpr(at *expr.AttributeExpr) *Items {
 	items := &Items{Type: at.Type.Name()}
-	switch actual := at.Type.(type) {
-	case expr.Primitive:
-		switch actual.Kind() {
+	p, ok := at.Type.(expr.Primitive)
+	if ok {
+		switch p.Kind() {
 		case expr.IntKind, expr.Int64Kind, expr.UIntKind, expr.UInt64Kind, expr.Int32Kind, expr.UInt32Kind:
 			items.Type = "integer"
 		case expr.Float32Kind, expr.Float64Kind:
@@ -390,12 +371,12 @@ func itemsFromExpr(at *expr.AttributeExpr) *Items {
 	return items
 }
 
-func responseSpecFromExpr(s *V2, root *expr.RootExpr, r *expr.HTTPResponseExpr, typeNamePrefix string) *Response {
+func responseSpecFromExpr(_ *V2, root *expr.RootExpr, r *expr.HTTPResponseExpr, typeNamePrefix string) *Response {
 	var schema *openapi.Schema
 	if mt, ok := r.Body.Type.(*expr.ResultTypeExpr); ok {
 		view := expr.DefaultView
-		if v, ok := r.Body.Meta["view"]; ok {
-			view = v[0]
+		if v, ok := r.Body.Meta.Last(expr.ViewMetaKey); ok {
+			view = v
 		}
 		schema = openapi.NewSchema()
 		schema.Ref = openapi.ResultTypeRefWithPrefix(root.API, mt, view, typeNamePrefix)
@@ -423,7 +404,7 @@ func headersFromExpr(headers *expr.MappedAttributeExpr) map[string]*Header {
 		return nil
 	}
 	res := make(map[string]*Header)
-	codegen.WalkMappedAttr(headers, func(_, n string, required bool, at *expr.AttributeExpr) error {
+	codegen.WalkMappedAttr(headers, func(_, n string, _ bool, at *expr.AttributeExpr) error { // nolint: errcheck
 		header := &Header{
 			Default:     at.DefaultValue,
 			Description: at.Description,
@@ -495,7 +476,7 @@ func buildPathFromFileServer(s *V2, root *expr.RootExpr, fs *expr.HTTPFileServer
 		if key == "" {
 			key = "/"
 		}
-		var path interface{}
+		var path any
 		var ok bool
 		if path, ok = s.Paths[key]; !ok {
 			path = new(Path)
@@ -521,7 +502,8 @@ func buildPathFromExpr(s *V2, root *expr.RootExpr, h *expr.HostExpr, route *expr
 		key = expr.HTTPWildcardRegex.ReplaceAllString(key, "/{$1}")
 		params := paramsFromExpr(endpoint.Params, key)
 		params = append(params, paramsFromHeaders(endpoint)...)
-		produces := []string{}
+		var produces []string
+
 		responses := make(map[string]*Response, len(endpoint.Responses))
 		for _, r := range endpoint.Responses {
 			if endpoint.MethodExpr.IsStreaming() {
@@ -536,13 +518,7 @@ func buildPathFromExpr(s *V2, root *expr.RootExpr, h *expr.HostExpr, route *expr
 			resp := responseSpecFromExpr(s, root, r, endpoint.Service.Name())
 			responses[strconv.Itoa(r.StatusCode)] = resp
 			if r.ContentType != "" {
-				foundCT := false
-				for _, ct := range produces {
-					if ct == r.ContentType {
-						foundCT = true
-						break
-					}
-				}
+				foundCT := slices.Contains(produces, r.ContentType)
 				if !foundCT {
 					produces = append(produces, r.ContentType)
 				}
@@ -614,10 +590,12 @@ func buildPathFromExpr(s *V2, root *expr.RootExpr, h *expr.HostExpr, route *expr
 		for i, req := range endpoint.Requirements {
 			requirement := make(map[string][]string)
 			for _, s := range req.Schemes {
-				requirement[s.Hash()] = []string{}
+				requirement[s.Hash()] = nil
 				switch s.Kind {
 				case expr.OAuth2Kind:
-					requirement[s.Hash()] = append(requirement[s.Hash()], req.Scopes...)
+					if len(req.Scopes) > 0 {
+						requirement[s.Hash()] = req.Scopes
+					}
 				case expr.BasicAuthKind, expr.APIKeyKind, expr.JWTKind:
 					lines := make([]string, 0, len(req.Scopes))
 					for _, scope := range req.Scopes {
@@ -634,11 +612,11 @@ func buildPathFromExpr(s *V2, root *expr.RootExpr, h *expr.HostExpr, route *expr
 			}
 			requirements[i] = requirement
 		}
-
+		_, deprecated := endpoint.MethodExpr.Meta.Last("openapi:deprecated")
 		operation := &Operation{
 			Tags:         tagNames,
 			Description:  description,
-			Summary:      summaryFromExpr(endpoint.Name()+" "+endpoint.Service.Name(), endpoint),
+			Summary:      summaryFromExpr(endpoint.Name()+" "+endpoint.Service.Name(), endpoint, root.API.Meta),
 			ExternalDocs: openapi.DocsFromExpr(endpoint.MethodExpr.Docs, endpoint.MethodExpr.Meta),
 			OperationID:  operationID,
 			Parameters:   params,
@@ -646,7 +624,7 @@ func buildPathFromExpr(s *V2, root *expr.RootExpr, h *expr.HostExpr, route *expr
 			Produces:     produces,
 			Responses:    responses,
 			Schemes:      schemes,
-			Deprecated:   false,
+			Deprecated:   deprecated,
 			Extensions:   openapi.ExtensionsFromExpr(endpoint.MethodExpr.Meta),
 			Security:     requirements,
 		}
@@ -663,7 +641,7 @@ func buildPathFromExpr(s *V2, root *expr.RootExpr, h *expr.HostExpr, route *expr
 		if bp != "/" {
 			key = strings.TrimPrefix(key, bp)
 		}
-		var path interface{}
+		var path any
 		var ok bool
 		if path, ok = s.Paths[key]; !ok {
 			path = new(Path)
@@ -690,7 +668,7 @@ func buildPathFromExpr(s *V2, root *expr.RootExpr, h *expr.HostExpr, route *expr
 	}
 }
 
-func initEnumValidation(def interface{}, values []interface{}) {
+func initEnumValidation(def any, values []any) {
 	switch actual := def.(type) {
 	case *Parameter:
 		actual.Enum = values
@@ -701,7 +679,7 @@ func initEnumValidation(def interface{}, values []interface{}) {
 	}
 }
 
-func initFormatValidation(def interface{}, format string) {
+func initFormatValidation(def any, format string) {
 	switch actual := def.(type) {
 	case *Parameter:
 		actual.Format = format
@@ -712,7 +690,7 @@ func initFormatValidation(def interface{}, format string) {
 	}
 }
 
-func initPatternValidation(def interface{}, pattern string) {
+func initPatternValidation(def any, pattern string) {
 	switch actual := def.(type) {
 	case *Parameter:
 		actual.Pattern = pattern
@@ -723,7 +701,7 @@ func initPatternValidation(def interface{}, pattern string) {
 	}
 }
 
-func initExclusiveMinimumValidation(def interface{}, exclMin *float64) {
+func initExclusiveMinimumValidation(def any, exclMin *float64) {
 	switch actual := def.(type) {
 	case *Parameter:
 		actual.Minimum = exclMin
@@ -737,21 +715,21 @@ func initExclusiveMinimumValidation(def interface{}, exclMin *float64) {
 	}
 }
 
-func initMinimumValidation(def interface{}, min *float64) {
+func initMinimumValidation(def any, minimum *float64) {
 	switch actual := def.(type) {
 	case *Parameter:
-		actual.Minimum = min
+		actual.Minimum = minimum
 		actual.ExclusiveMinimum = false
 	case *Header:
-		actual.Minimum = min
+		actual.Minimum = minimum
 		actual.ExclusiveMinimum = false
 	case *Items:
-		actual.Minimum = min
+		actual.Minimum = minimum
 		actual.ExclusiveMinimum = false
 	}
 }
 
-func initExclusiveMaximumValidation(def interface{}, exclMax *float64) {
+func initExclusiveMaximumValidation(def any, exclMax *float64) {
 	switch actual := def.(type) {
 	case *Parameter:
 		actual.Maximum = exclMax
@@ -765,51 +743,51 @@ func initExclusiveMaximumValidation(def interface{}, exclMax *float64) {
 	}
 }
 
-func initMaximumValidation(def interface{}, max *float64) {
+func initMaximumValidation(def any, maximum *float64) {
 	switch actual := def.(type) {
 	case *Parameter:
-		actual.Maximum = max
+		actual.Maximum = maximum
 		actual.ExclusiveMaximum = false
 	case *Header:
-		actual.Maximum = max
+		actual.Maximum = maximum
 		actual.ExclusiveMaximum = false
 	case *Items:
-		actual.Maximum = max
+		actual.Maximum = maximum
 		actual.ExclusiveMaximum = false
 	}
 }
 
-func initMinLengthValidation(def interface{}, isArray bool, min *int) {
+func initMinLengthValidation(def any, isArray bool, minLength *int) {
 	switch actual := def.(type) {
 	case *Parameter:
 		if isArray {
-			actual.MinItems = min
+			actual.MinItems = minLength
 		} else {
-			actual.MinLength = min
+			actual.MinLength = minLength
 		}
 	case *Header:
-		actual.MinLength = min
+		actual.MinLength = minLength
 	case *Items:
-		actual.MinLength = min
+		actual.MinLength = minLength
 	}
 }
 
-func initMaxLengthValidation(def interface{}, isArray bool, max *int) {
+func initMaxLengthValidation(def any, isArray bool, maxLength *int) {
 	switch actual := def.(type) {
 	case *Parameter:
 		if isArray {
-			actual.MaxItems = max
+			actual.MaxItems = maxLength
 		} else {
-			actual.MaxLength = max
+			actual.MaxLength = maxLength
 		}
 	case *Header:
-		actual.MaxLength = max
+		actual.MaxLength = maxLength
 	case *Items:
-		actual.MaxLength = max
+		actual.MaxLength = maxLength
 	}
 }
 
-func initValidations(attr *expr.AttributeExpr, def interface{}) {
+func initValidations(attr *expr.AttributeExpr, def any) {
 	val := attr.Validation
 	if val == nil {
 		return
