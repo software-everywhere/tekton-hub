@@ -3,11 +3,10 @@ package goa
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/hashicorp/go-multierror"
 )
 
 type (
@@ -30,7 +29,7 @@ type (
 		Fault bool
 		// History tracks all the individual errors that were built into this error, should
 		// this error have been merged.
-		history []ServiceError
+		history []*ServiceError
 		// err holds the original error if exists.
 		err error
 	}
@@ -57,6 +56,13 @@ const (
 	InvalidRange = "invalid_range"
 	// InvalidLength is the error name for invalid length errors.
 	InvalidLength = "invalid_length"
+	// UnsupportedMediaType is the error name returned by the Goa decoder
+	// when the content type of the HTTP request body is not supported.
+	UnsupportedMediaType = "unsupported_media_type"
+	// DecodePayload is the error name for decode payload errors.
+	DecodePayload = "decode_payload"
+	// MissingPayload is the error name for missing payload errors.
+	MissingPayload = "missing_payload"
 )
 
 // NewServiceError creates an error.
@@ -74,13 +80,13 @@ func NewServiceError(err error, name string, timeout, temporary, fault bool) *Se
 
 // Fault creates an error given a format and values a la fmt.Printf. The error
 // has the Fault field set to true.
-func Fault(format string, v ...interface{}) *ServiceError {
+func Fault(format string, v ...any) *ServiceError {
 	return newError("fault", false, false, true, format, v...)
 }
 
 // PermanentError creates an error given a name and a format and values a la
 // fmt.Printf.
-func PermanentError(name, format string, v ...interface{}) *ServiceError {
+func PermanentError(name, format string, v ...any) *ServiceError {
 	return newError(name, false, false, false, format, v...)
 }
 
@@ -88,38 +94,44 @@ func PermanentError(name, format string, v ...interface{}) *ServiceError {
 // and that retrying the request may be successful. TemporaryError creates an
 // error given a name and a format and values a la fmt.Printf. The error has the
 // Temporary field set to true.
-func TemporaryError(name, format string, v ...interface{}) *ServiceError {
+func TemporaryError(name, format string, v ...any) *ServiceError {
 	return newError(name, false, true, false, format, v...)
 }
 
 // PermanentTimeoutError creates an error given a name and a format and values a
 // la fmt.Printf. The error has the Timeout field set to true.
-func PermanentTimeoutError(name, format string, v ...interface{}) *ServiceError {
+func PermanentTimeoutError(name, format string, v ...any) *ServiceError {
 	return newError(name, true, false, false, format, v...)
 }
 
 // TemporaryTimeoutError creates an error given a name and a format and values a
 // la fmt.Printf. The error has both the Timeout and Temporary fields set to
 // true.
-func TemporaryTimeoutError(name, format string, v ...interface{}) *ServiceError {
+func TemporaryTimeoutError(name, format string, v ...any) *ServiceError {
 	return newError(name, true, true, false, format, v...)
 }
 
 // MissingPayloadError is the error produced by the generated code when a
 // request is missing a required payload.
 func MissingPayloadError() error {
-	return PermanentError("missing_payload", "missing required payload")
+	return PermanentError(MissingPayload, "missing required payload")
 }
 
 // DecodePayloadError is the error produced by the generated code when a request
 // body cannot be decoded successfully.
 func DecodePayloadError(msg string) error {
-	return PermanentError("decode_payload", msg)
+	return PermanentError(DecodePayload, "%s", msg)
+}
+
+// UnsupportedMediaTypeError is the error produced by the Goa decoder when the
+// content type of the HTTP request body is not supported.
+func UnsupportedMediaTypeError(ct string) error {
+	return PermanentError(UnsupportedMediaType, "unsupported media type %s", ct)
 }
 
 // InvalidFieldTypeError is the error produced by the generated code when the
 // type of a payload field does not match the type defined in the design.
-func InvalidFieldTypeError(name string, val interface{}, expected string) error {
+func InvalidFieldTypeError(name string, val any, expected string) error {
 	return withField(name, PermanentError(
 		InvalidFieldType, "invalid value %#v for %q, must be a %s", val, name, expected))
 }
@@ -134,7 +146,7 @@ func MissingFieldError(name, context string) error {
 // InvalidEnumValueError is the error produced by the generated code when the
 // value of a payload field does not match one the values defined in the design
 // Enum validation.
-func InvalidEnumValueError(name string, val interface{}, allowed []interface{}) error {
+func InvalidEnumValueError(name string, val any, allowed []any) error {
 	elems := make([]string, len(allowed))
 	for i, a := range allowed {
 		elems[i] = fmt.Sprintf("%#v", a)
@@ -154,7 +166,7 @@ func InvalidFormatError(name, target string, format Format, formatError error) e
 // InvalidPatternError is the error produced by the generated code when the
 // value of a payload field does not match the pattern validation defined in the
 // design.
-func InvalidPatternError(name, target string, pattern string) error {
+func InvalidPatternError(name, target, pattern string) error {
 	return withField(name, PermanentError(
 		InvalidPattern, "%s must match the regexp %q but got value %q", name, pattern, target))
 }
@@ -162,7 +174,7 @@ func InvalidPatternError(name, target string, pattern string) error {
 // InvalidRangeError is the error produced by the generated code when the value
 // of a payload field does not match the range validation defined in the design.
 // value may be an int or a float64.
-func InvalidRangeError(name string, target interface{}, value interface{}, min bool) error {
+func InvalidRangeError(name string, target, value any, min bool) error {
 	comp := "greater or equal"
 	if !min {
 		comp = "lesser or equal"
@@ -174,7 +186,7 @@ func InvalidRangeError(name string, target interface{}, value interface{}, min b
 // InvalidLengthError is the error produced by the generated code when the value
 // of a payload field does not match the length validation defined in the
 // design.
-func InvalidLengthError(name string, target interface{}, ln, value int, min bool) error {
+func InvalidLengthError(name string, target any, ln, value int, min bool) error {
 	comp := "greater or equal"
 	if !min {
 		comp = "lesser or equal"
@@ -192,7 +204,7 @@ func NewErrorID() string {
 	// trade-off between probability of clashes and length of ID (6 * 4/3 =
 	// 8 chars) since clashes are not catastrophic.
 	b := make([]byte, 6)
-	io.ReadFull(rand.Reader, b)
+	io.ReadFull(rand.Reader, b) // nolint: errcheck
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
@@ -228,7 +240,7 @@ func MergeErrors(err, other error) error {
 	//
 	// Do this before we modify ourselves, as History() may include us!
 	e.history = append(e.History(), o.History()...)
-	e.err = multierror.Append(e.err, o.err)
+	e.err = errors.Join(e.err, o.err)
 
 	e.Message = e.Message + "; " + o.Message
 	e.Timeout = e.Timeout && o.Timeout
@@ -239,12 +251,12 @@ func MergeErrors(err, other error) error {
 }
 
 // History returns the history of error revisions, ignoring the result of any merges.
-func (e ServiceError) History() []ServiceError {
+func (e *ServiceError) History() []*ServiceError {
 	if len(e.history) > 0 {
 		return e.history
 	}
 
-	return []ServiceError{e}
+	return []*ServiceError{e}
 }
 
 // Error returns the error message.
@@ -265,7 +277,7 @@ func withField(field string, err *ServiceError) *ServiceError {
 	return err
 }
 
-func newError(name string, timeout, temporary, fault bool, format string, v ...interface{}) *ServiceError {
+func newError(name string, timeout, temporary, fault bool, format string, v ...any) *ServiceError {
 	return &ServiceError{
 		Name:      name,
 		ID:        NewErrorID(),
@@ -277,8 +289,8 @@ func newError(name string, timeout, temporary, fault bool, format string, v ...i
 }
 
 func asError(err error) *ServiceError {
-	e, ok := err.(*ServiceError)
-	if !ok {
+	var e *ServiceError
+	if !errors.As(err, &e) {
 		return &ServiceError{
 			Name:    "error",
 			ID:      NewErrorID(),
